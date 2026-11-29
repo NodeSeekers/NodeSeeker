@@ -174,6 +174,7 @@ async function restoreTelegramConfig() {
     telegramOfflineMessageSyncEnabled: true,
     telegramSilentPushEnabled: false,
     telegramBotToken: "",
+    telegramAdminUserId: "",
     telegramChatId: "",
     telegramTargets: [],
     telegramKeywordRules: [],
@@ -205,6 +206,7 @@ async function restoreTelegramConfig() {
     await chrome.storage.local.remove("telegramMentionReplyNotificationsEnabled");
   }
   document.querySelector("#telegramBotToken").value = config.telegramBotToken;
+  document.querySelector("#telegramAdminUserId").value = config.telegramAdminUserId;
   telegramTargets = normalizeTelegramTargets(config.telegramTargets);
   if (telegramTargets.length === 0 && config.telegramChatId) {
     telegramTargets = [{
@@ -274,6 +276,7 @@ async function restoreTelegramConfig() {
 }
 
 document.querySelector("#openTelegramBot").addEventListener("click", openTelegramBot);
+document.querySelector("#telegramAdminUserId").addEventListener("change", () => saveTelegramAdminUserId());
 document.querySelector("#telegramDirectTopicPickerButton").addEventListener("click", toggleTelegramDirectTopicPicker);
 document.querySelector("#telegramDirectTopicMenu").addEventListener("click", handleTelegramDirectTopicMenuClick);
 document.querySelector("#telegramBotToken").addEventListener("input", handleTelegramBotTokenInput);
@@ -524,7 +527,28 @@ async function sendTelegramTest(event) {
   }
 }
 
+async function saveTelegramAdminUserId({ required = false } = {}) {
+  const input = document.querySelector("#telegramAdminUserId");
+  const userId = input.value.trim();
+  if (required && !userId) {
+    showToast("请先填写管理员 TG ID", "error");
+    return false;
+  }
+  if (userId && !/^[1-9]\d*$/.test(userId)) {
+    showToast("管理员 TG ID 必须是数字用户 ID", "error");
+    return false;
+  }
+  try {
+    await chrome.storage.local.set({ telegramAdminUserId: userId });
+    return true;
+  } catch (error) {
+    showToast(formatToastError(error, "保存管理员 TG ID 失败"), "error");
+    return false;
+  }
+}
+
 async function openTelegramBot() {
+  if (!await saveTelegramAdminUserId({ required: true })) return;
   if (!await saveTelegramConfig({ silent: true })) return;
   try {
     await chrome.storage.local.set({
@@ -752,7 +776,8 @@ function handleTelegramChannelInput() {
 async function ensureTelegramPersonalTarget(value, targetName = "个人聊天", notify = false) {
   const chatId = String(value || "").trim();
   if (!chatId) return;
-  const stored = await chrome.storage.local.get({ telegramTargets: [] });
+  const stored = await chrome.storage.local.get({ telegramAdminUserId: "", telegramTargets: [] });
+  if (chatId !== String(stored.telegramAdminUserId).trim()) return;
   telegramTargets = normalizeTelegramTargets(stored.telegramTargets);
   let added = false;
   if (!telegramTargets.some((target) => target.type === "personal" && target.chatId === chatId)) {
@@ -1528,7 +1553,7 @@ async function resetTelegramConfig() {
     "telegramMonitorIntervalSeconds", "telegramRssMonitorIntervalSeconds",
     "telegramOfflineMessageSyncEnabled",
     "telegramSilentPushEnabled",
-    "telegramBotToken", "telegramTargets",
+    "telegramBotToken", "telegramAdminUserId", "telegramTargets",
     "telegramChatId", "telegramKeywordRules", "telegramBlockedKeywords", "telegramBoardSlugs",
     "telegramMessageCursors", "telegramSystemNotificationUserId", "telegramRssSeenIds", "telegramRssPendingPosts", "telegramActivityStatus:at", "telegramActivityStatus:reply", "telegramRssInitialized", "telegramRssHistory",
     "telegramManagedTopics", "telegramSettingsTopics", "telegramProcessedTopicUpdateIds", "telegramPendingTopicImageMarkdowns",
@@ -1546,6 +1571,7 @@ async function resetTelegramConfig() {
     selectedTelegramHistoryKeys.clear();
     selectedTelegramManagedTopicIds.clear();
     document.querySelector("#telegramBotToken").value = "";
+    document.querySelector("#telegramAdminUserId").value = "";
     document.querySelector("#telegramTargetName").value = "NodeSeeker 通知";
     document.querySelector("#telegramTargetChatId").value = "";
     document.querySelector("#telegramTargetType").value = "personal";

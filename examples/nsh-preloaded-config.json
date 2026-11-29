@@ -73,6 +73,7 @@
     "telegramRssMonitorIntervalSeconds": 60,
     "telegramMonitorPaused": false,
     "telegramBotToken": "",
+    "telegramAdminUserId": "",
     "telegramTargets": [],
     "telegramKeywordRules": [],
     "telegramBlockedKeywords": [],

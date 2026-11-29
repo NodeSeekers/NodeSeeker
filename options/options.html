@@ -438,6 +438,11 @@
             <div id="telegramProtectedSettings" hidden>
               <fieldset class="telegram-target-settings">
                 <legend id="telegramTargetListTitle">步骤1.推送目标</legend>
+                <label class="telegram-admin-field">
+                  <span>管理员 TG ID</span>
+                  <input id="telegramAdminUserId" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" aria-describedby="telegramAdminUserIdHelp">
+                </label>
+                <p id="telegramAdminUserIdHelp" class="config-description">填写 Telegram 数字用户 ID。机器人管理菜单仅供此账号使用。</p>
                 <div class="telegram-target-form">
                   <select id="telegramTargetType" aria-label="目标类型">
                     <option value="personal">个人</option>

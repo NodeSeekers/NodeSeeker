@@ -453,14 +453,14 @@ test("Telegram photo sends use the same conditional and forced silent-push setti
 });
 
 test("opening the bot starts a five-minute personal /start listener", async () => {
-  const stored = { telegramBotToken: "123456:secret" };
+  const stored = { telegramBotToken: "123456:secret", telegramAdminUserId: "222" };
   let alarm;
   const sandbox = createSandbox();
   let pollerEnsured = false;
   sandbox.ensureTelegramUpdatesLongPoll = async () => { pollerEnsured = true; };
   sandbox.chrome = {
     storage: { local: {
-      get: async () => ({ telegramBotToken: stored.telegramBotToken }),
+      get: async (defaults) => ({ ...defaults, ...stored }),
       set: async (values) => Object.assign(stored, values)
     } },
     alarms: { create: async (...args) => { alarm = args; } }
@@ -480,6 +480,7 @@ test("long-poll /start update fills Chat ID, replies, and stops its alarm", asyn
   const startTime = Math.floor(Date.now() / 1000) - 1;
   const stored = {
     telegramBotToken: "123456:secret",
+    telegramAdminUserId: "222",
     telegramPersonalStartWatchUntil: Date.now() + 5 * 60 * 1000,
     telegramPersonalStartWatchSince: startTime
   };
@@ -505,11 +506,14 @@ test("long-poll /start update fills Chat ID, replies, and stops its alarm", asyn
     runtime: { sendMessage: async (message) => runtimeMessages.push(message) }
   };
   sandbox.sendTelegramMessage = async (...args) => sentReplies.push(args);
-  sandbox.ensureTelegramSettingsEntry = async (...args) => settingsEntries.push(args);
+  sandbox.showTelegramSettingsHome = async (...args) => settingsEntries.push(args);
 
   await vm.runInContext(`processTelegramPersonalStartUpdateIfWatching("123456:secret", [{
     update_id: 91,
-    message: { date: Date.now() / 1000, chat: { type: "private", id: 222 }, text: "/start" }
+    message: { date: Date.now() / 1000, chat: { type: "private", id: 222 }, from: { id: 222 }, text: "/start" }
+  }, {
+    update_id: 92,
+    message: { date: Date.now() / 1000, chat: { type: "private", id: 444 }, from: { id: 444 }, text: "/start" }
   }])`, sandbox);
 
   expect(stored.telegramTargets).toEqual([expect.objectContaining({
@@ -521,7 +525,7 @@ test("long-poll /start update fills Chat ID, replies, and stops its alarm", asyn
   expect(stored.telegramPendingPersonalChatId).toBeUndefined();
   expect(stored.telegramPersonalStartWatchUntil).toBe(0);
   expect(clearedAlarm).toBe("nshTelegram:personal-start");
-  expect(settingsEntries).toEqual([["123456:secret", "222"]]);
+  expect(settingsEntries).toEqual([["123456:secret", "222", { refreshKeyboard: true }]]);
   expect(sentReplies).toHaveLength(0);
   expect(runtimeMessages).toContainEqual(expect.objectContaining({
     type: "telegram:personalChatIdDetected",
@@ -530,10 +534,135 @@ test("long-poll /start update fills Chat ID, replies, and stops its alarm", asyn
   }));
 });
 
+test("each Telegram /start removes the previous reply keyboard before sending a new one", async () => {
+  const token = "123456:secret";
+  const iconId = "settings-icon";
+  const stored = {
+    telegramAdminUserId: "222",
+    telegramMonitorPaused: true,
+    telegramPersonalStartWatchUntil: Date.now() + 60_000,
+    telegramSettingsTopics: [{
+      id: "settings", kind: "settings", chatId: "222", topicId: "7", name: "Settings",
+      iconCustomEmojiId: iconId, commandMenuVersion: 1, replyKeyboardMessageId: 50, replyKeyboardVersion: 4,
+      menuMessageId: 51
+    }]
+  };
+  const updates = ["/start nodeseek_helper", "/start", "打开设置"].map((text, index) => ({
+    update_id: index + 1,
+    message: { chat: { id: 222, type: "private" }, from: { id: 222 }, text }
+  }));
+  const markupSent = [];
+  const keyboardMessageIds = [];
+  let nextMessageId = 100;
+  const sandbox = createSandbox(async (url, options) => {
+    if (url.includes("/getUpdates?")) {
+      return { ok: true, json: async () => ({ ok: true, result: updates }) };
+    }
+    const payload = JSON.parse(options.body);
+    const messageId = nextMessageId++;
+    if (url.endsWith("/sendMessage")) {
+      expect(payload.chat_id).toBe("222");
+      expect(payload.message_thread_id).toBe(7);
+      markupSent.push(payload.reply_markup);
+      if (payload.reply_markup.keyboard) keyboardMessageIds.push(messageId);
+    }
+    return { ok: true, json: async () => ({ ok: true, result: { message_id: messageId } }) };
+  });
+  sandbox.getTelegramSettingsTopicIconCustomEmojiId = async () => iconId;
+  sandbox.chrome = {
+    storage: { local: {
+      get: async (defaults) => ({ ...defaults, ...stored }),
+      set: async (values) => Object.assign(stored, values),
+      remove: async (keys) => { for (const key of keys) delete stored[key]; }
+    } },
+    alarms: { clear: async () => {} },
+    runtime: { sendMessage: async () => {} }
+  };
+
+  await sandbox.getTelegramUpdatesAndProcess(token);
+
+  const remove = { remove_keyboard: true };
+  const keyboard = expect.objectContaining({ keyboard: [[{ text: "打开设置" }]] });
+  const menu = expect.objectContaining({ inline_keyboard: expect.any(Array) });
+  expect(markupSent).toEqual([remove, keyboard, menu, remove, keyboard, menu, menu]);
+  expect(stored.telegramTargets).toEqual([expect.objectContaining({ chatId: "222" })]);
+  expect(stored.telegramSettingsTopics[0]).toMatchObject({
+    replyKeyboardMessageId: keyboardMessageIds[1], replyKeyboardVersion: 4
+  });
+  expect(stored.telegramPersonalStartOffset).toBe(4);
+});
+
+test("Telegram ignores non-admin /start and old management buttons without replying or changing settings", async () => {
+  const token = "123456:secret";
+  const stored = {
+    telegramAdminUserId: "222",
+    telegramTargets: [{ type: "personal", chatId: "444" }],
+    telegramSettingsTopics: [
+      { id: "foreign-settings", chatId: "444", topicId: "1", selectedDialogIds: ["foreign-dm"] },
+      { id: "admin-settings", chatId: "222", topicId: "2" }
+    ],
+    telegramManagedTopics: [{ id: "foreign-dm", kind: "dm", chatId: "444", topicId: "3", nsUserId: "999" }],
+    telegramSilentPushEnabled: false,
+    telegramPersonalStartWatchUntil: Date.now() + 60_000
+  };
+  const message = (id, text, topicId) => ({ chat: { id, type: "private" }, from: { id }, text, message_thread_id: topicId });
+  const callback = (id, userId, chatId, topicId, data) => ({
+    id, from: { id: userId }, message: message(chatId, "", topicId), data
+  });
+  const updates = [
+    { update_id: 1, message: message(444, "/start", 3) },
+    { update_id: 2, message: message(444, "打开设置") },
+    { update_id: 3, callback_query: callback("foreign-mute", 444, 444, 1, "nsh:mute") },
+    { update_id: 4, callback_query: callback("foreign-delete", 444, 444, 1, "nsh:confirm-delete:0") },
+    { update_id: 5, callback_query: callback("wrong-sender", 444, 222, 2, "nsh:mute") },
+    { update_id: 6, callback_query: callback("wrong-chat", 222, 444, 1, "nsh:mute") }
+  ];
+  stored.telegramPendingPersonalStartUpdates = [{ updateId: 1, update: updates[0], nextRetryAt: Date.now() + 60_000 }];
+  const calls = [];
+  const sandbox = createSandbox(async () => ({ ok: true, json: async () => ({ ok: true, result: updates }) }));
+  sandbox.chrome = {
+    storage: { local: {
+      get: async (defaults) => ({ ...defaults, ...stored }),
+      set: async (values) => Object.assign(stored, values)
+    } }
+  };
+  sandbox.showTelegramSettingsHome = async (...args) => calls.push(["menu", ...args]);
+  sandbox.editTelegramSettingsMessage = async () => calls.push(["edit"]);
+  sandbox.answerTelegramCallbackQuery = async (_token, id) => calls.push(["answer", id]);
+  sandbox.deleteTelegramManagedTopics = async (ids) => calls.push(["delete", ids]);
+  sandbox.sendNodeSeekPrivateMessage = async (...args) => calls.push(["forward", ...args]);
+
+  await sandbox.getTelegramUpdatesAndProcess(token, null, 0, undefined, { allowSettingsCallbacks: true });
+
+  expect(calls).toEqual([]);
+  expect(stored.telegramTargets).toEqual([{ type: "personal", chatId: "444" }]);
+  expect(stored.telegramSilentPushEnabled).toBe(false);
+  expect(stored.telegramPendingPersonalStartUpdates).toEqual([]);
+  expect(stored.telegramPersonalStartWatchUntil).toBeGreaterThan(Date.now());
+  expect(stored.telegramPersonalStartOffset).toBe(7);
+
+  stored.telegramPersonalStartWatchUntil = 0;
+  updates.splice(0, updates.length,
+    { update_id: 7, message: message(222, "/start") },
+    { update_id: 8, callback_query: callback("admin-mute", 222, 222, 2, "nsh:mute") });
+  stored.telegramAdminUserId = "";
+  await sandbox.getTelegramUpdatesAndProcess(token, null, 0, undefined, { allowSettingsCallbacks: true });
+  expect(calls).toEqual([]);
+  expect(stored.telegramSilentPushEnabled).toBe(false);
+
+  stored.telegramAdminUserId = "222";
+  updates[0].update_id = 9;
+  updates[1].update_id = 10;
+  await sandbox.getTelegramUpdatesAndProcess(token, null, 0, undefined, { allowSettingsCallbacks: true });
+  expect(calls).toEqual([["menu", token, "222", { refreshKeyboard: true }], ["edit"], ["answer", "admin-mute"]]);
+  expect(stored.telegramSilentPushEnabled).toBe(true);
+});
+
 test("long polling advances its offset across full batches before a new /start update", async () => {
   const startTime = Math.floor(Date.now() / 1000) - 1;
   const stored = {
     telegramBotToken: "123456:secret",
+    telegramAdminUserId: "222",
     telegramPersonalStartWatchUntil: Date.now() + 5 * 60 * 1000,
     telegramPersonalStartWatchSince: startTime
   };
@@ -549,14 +678,14 @@ test("long polling advances its offset across full batches before a new /start u
       }))
       : [{
         update_id: 101,
-        message: { date: Date.now() / 1000, chat: { type: "private", id: 222 }, text: "/start" }
+        message: { date: Date.now() / 1000, chat: { type: "private", id: 222 }, from: { id: 222 }, text: "/start" }
       }];
     return { ok: true, status: 200, json: async () => ({ ok: true, result: updates }) };
   });
   sandbox.cacheTelegramDirectTopicUpdates = async () => {};
   sandbox.processTelegramManagedTopicUpdates = async () => {};
   sandbox.processTelegramSettingsUpdates = async () => {};
-  sandbox.ensureTelegramSettingsEntry = async (...args) => settingsEntries.push(args);
+  sandbox.showTelegramSettingsHome = async (...args) => settingsEntries.push(args);
   sandbox.chrome = {
     storage: { local: {
       get: async (query) => typeof query === "string"
@@ -589,7 +718,7 @@ test("long polling advances its offset across full batches before a new /start u
   })]);
   expect(stored.telegramPendingPersonalChatId).toBeUndefined();
   expect(stored.telegramPersonalStartOffset).toBe(102);
-  expect(settingsEntries).toEqual([["123456:secret", "222"]]);
+  expect(settingsEntries).toEqual([["123456:secret", "222", { refreshKeyboard: true }]]);
   expect(replies).toHaveLength(0);
 });
 
@@ -704,6 +833,7 @@ test("failed Topic replies retry the same Telegram update with persisted backoff
 
 test("a failing personal /start registration is queued without blocking Telegram update offset", async () => {
   const stored = {
+    telegramAdminUserId: "333",
     telegramPersonalStartOffset: 0,
     telegramPersonalStartWatchUntil: Date.now() + 60_000,
     telegramPersonalStartWatchSince: 0,

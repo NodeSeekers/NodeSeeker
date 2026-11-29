@@ -191,6 +191,13 @@ test("extension loads, saves settings, and communicates with its background", as
     await page.locator("#telegramTargetType").selectOption("personal");
     await expect(page.locator("#telegramDirectFields")).toBeHidden();
     await expect(page.locator("#openTelegramBot")).toBeVisible();
+    const adminUserId = page.getByLabel("管理员 TG ID");
+    await adminUserId.fill("987654");
+    await adminUserId.blur();
+    await expect.poll(() => worker.evaluate(async () => {
+      const state = await chrome.storage.local.get("telegramAdminUserId");
+      return state.telegramAdminUserId;
+    })).toBe("987654");
     await page.evaluate(async () => ensureTelegramPersonalTarget("987654", "test personal"));
     await expect(page.locator("#telegramTargetList")).toContainText("test personal");
     await expect(page.locator("#telegramTargetList")).not.toContainText("987654");
@@ -278,6 +285,7 @@ test("extension loads, saves settings, and communicates with its background", as
     })).toEqual([[ ["NoBrand"], ["无限"] ], [ ["台湾", "TW"], ["家宽"] ]]);
     await page.locator('[data-panel-target="telegram-panel"]').click();
     await expect(page.locator("#telegramTargetList")).toContainText("test personal");
+    await expect(adminUserId).toHaveValue("987654");
     await expect(page.locator("#telegramKeywordRuleList")).toContainText("已出");
     await page.locator('[data-panel-target="telegram-panel"]').click();
     const targetToggle = page.locator("#telegramTargetList [data-telegram-target-enabled]").first();

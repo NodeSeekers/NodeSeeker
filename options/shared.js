@@ -87,6 +87,7 @@ const TELEGRAM_SYNC_CONFIG_DEFAULTS = {
   telegramRssMonitorIntervalSeconds: 60,
   telegramMonitorPaused: false,
   telegramBotToken: "",
+  telegramAdminUserId: "",
   telegramTargets: [],
   telegramKeywordRules: [],
   telegramBlockedKeywords: [],

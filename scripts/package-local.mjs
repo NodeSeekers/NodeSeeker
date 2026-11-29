@@ -21,6 +21,7 @@ delete configPayload.options.uploadEndpoint;
 Object.assign(configPayload.options, {
   apiKey: "",
   telegramBotToken: "",
+  telegramAdminUserId: "",
   telegramTargets: [],
   telegramMentionNotificationsEnabled: false,
   telegramReplyNotificationsEnabled: false,

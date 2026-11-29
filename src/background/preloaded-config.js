@@ -55,6 +55,7 @@ const PRELOADED_CONFIG_STORAGE_KEYS = Object.freeze([
   "telegramSilentPushEnabled",
   "telegramRssMonitorIntervalSeconds",
   "telegramBotToken",
+  "telegramAdminUserId",
   "telegramTargets",
   "telegramKeywordRules",
   "telegramBlockedKeywords",

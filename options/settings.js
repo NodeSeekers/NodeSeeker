@@ -258,6 +258,7 @@ async function resetOptions() {
       "telegramSilentPushEnabled",
       "telegramRssMonitorIntervalSeconds",
       "telegramBotToken",
+      "telegramAdminUserId",
       "telegramTargets",
       "telegramKeywordRules",
       "telegramBlockedKeywords",

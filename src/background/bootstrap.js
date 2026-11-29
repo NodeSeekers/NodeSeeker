@@ -86,6 +86,7 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
 
   if ([
     "telegramBotToken",
+    "telegramAdminUserId",
     "telegramTargets",
     "telegramManagedTopics",
     "telegramMessageNotificationsEnabled",

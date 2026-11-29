@@ -319,6 +319,13 @@ form {
   align-items: end;
 }
 
+.telegram-admin-field {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+}
+
 .telegram-target-actions {
   grid-column: 1 / -1;
   display: flex;

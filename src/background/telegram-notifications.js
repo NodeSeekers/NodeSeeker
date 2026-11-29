@@ -1,5 +1,6 @@
 const TELEGRAM_KEYS = {
   token: "telegramBotToken",
+  adminUserId: "telegramAdminUserId",
   targets: "telegramTargets",
   messagesEnabled: "telegramMessageNotificationsEnabled",
   postsEnabled: "telegramPostNotificationsEnabled",
@@ -477,17 +478,23 @@ function isTelegramRssMonitorReady(config) {
   return isTelegramMonitorReady(config) && config[TELEGRAM_KEYS.postsEnabled] === true;
 }
 
+function getTelegramAdminUserId(config) {
+  const userId = String(config[TELEGRAM_KEYS.adminUserId] || "").trim();
+  return /^[1-9]\d*$/.test(userId) ? userId : "";
+}
+
+function isTelegramAdminPrivateChat(chat, sender, adminUserId) {
+  return Boolean(adminUserId) && chat?.type === "private" && sender?.is_bot !== true
+    && String(chat.id) === adminUserId && String(sender?.id) === adminUserId;
+}
+
 function isTelegramUpdateLongPollNeeded(config) {
   const token = String(config[TELEGRAM_KEYS.token] || "").trim();
   if (!token) return false;
-  const watchActive = Number(config[TELEGRAM_PERSONAL_START_WATCH_UNTIL_KEY]) > Date.now();
   const directScanActive = Number(config[TELEGRAM_DIRECT_TOPIC_SCAN_UNTIL_KEY]) > Date.now();
-  if (watchActive || directScanActive) return true;
+  if (getTelegramAdminUserId(config) || directScanActive) return true;
 
   const targets = Array.isArray(config[TELEGRAM_KEYS.targets]) ? config[TELEGRAM_KEYS.targets] : [];
-  const hasPersonalSettingsTarget = targets.some((target) => target?.type !== "direct" && target?.chatId);
-  if (hasPersonalSettingsTarget) return true;
-
   if (!isTelegramMonitorReady(config)) return false;
   const hasDirectTarget = targets.some((target) => target?.type === "direct" && target?.enabled !== false);
   const topics = Array.isArray(config[TELEGRAM_KEYS.managedTopics]) ? config[TELEGRAM_KEYS.managedTopics] : [];
@@ -498,6 +505,7 @@ function isTelegramUpdateLongPollNeeded(config) {
 async function ensureTelegramUpdatesLongPoll() {
   const config = await chrome.storage.local.get({
     [TELEGRAM_KEYS.token]: "",
+    [TELEGRAM_KEYS.adminUserId]: "",
     [TELEGRAM_KEYS.targets]: [],
     [TELEGRAM_KEYS.messagesEnabled]: true,
     [TELEGRAM_KEYS.postsEnabled]: true,
@@ -508,7 +516,6 @@ async function ensureTelegramUpdatesLongPoll() {
     [TELEGRAM_KEYS.systemLikeEnabled]: true,
     [TELEGRAM_KEYS.managedTopics]: [],
     telegramMentionReplyNotificationsEnabled: false,
-    [TELEGRAM_PERSONAL_START_WATCH_UNTIL_KEY]: 0,
     [TELEGRAM_DIRECT_TOPIC_SCAN_UNTIL_KEY]: 0,
     [TELEGRAM_KEYS.paused]: false
   });
@@ -546,6 +553,7 @@ async function runTelegramUpdatesLongPoll() {
     while (true) {
       const config = await chrome.storage.local.get({
         [TELEGRAM_KEYS.token]: "",
+        [TELEGRAM_KEYS.adminUserId]: "",
         [TELEGRAM_KEYS.targets]: [],
         [TELEGRAM_KEYS.messagesEnabled]: true,
         [TELEGRAM_KEYS.postsEnabled]: true,
@@ -556,7 +564,6 @@ async function runTelegramUpdatesLongPoll() {
         [TELEGRAM_KEYS.systemLikeEnabled]: true,
         [TELEGRAM_KEYS.managedTopics]: [],
         telegramMentionReplyNotificationsEnabled: false,
-        [TELEGRAM_PERSONAL_START_WATCH_UNTIL_KEY]: 0,
         [TELEGRAM_DIRECT_TOPIC_SCAN_UNTIL_KEY]: 0,
         [TELEGRAM_KEYS.paused]: false
       });
@@ -2628,18 +2635,20 @@ function resolveTelegramUpdateBatchWaiters(batch) {
 
 async function processTelegramPersonalStartUpdateIfWatching(token, updates, sessionStartedAt = 0) {
   const watch = await chrome.storage.local.get({
+    [TELEGRAM_KEYS.adminUserId]: "",
     [TELEGRAM_PERSONAL_START_WATCH_UNTIL_KEY]: 0,
     [TELEGRAM_PERSONAL_START_WATCH_SINCE_KEY]: 0,
     [TELEGRAM_KEYS.pendingStartUpdates]: []
   });
   const pending = Array.isArray(watch[TELEGRAM_KEYS.pendingStartUpdates])
     ? [...watch[TELEGRAM_KEYS.pendingStartUpdates]] : [];
+  const adminUserId = getTelegramAdminUserId(watch);
   const minimumStartDate = Math.max(
     Number(watch[TELEGRAM_PERSONAL_START_WATCH_SINCE_KEY]) || 0,
     Number(sessionStartedAt) || 0
   );
   if (Number(watch[TELEGRAM_PERSONAL_START_WATCH_UNTIL_KEY]) > Date.now()) {
-    const update = findTelegramPersonalStartUpdate(updates, minimumStartDate);
+    const update = updates.find((candidate) => isTelegramPersonalStartUpdate(candidate, adminUserId, minimumStartDate));
     const updateId = Number(update?.update_id) || 0;
     if (update && updateId > 0 && !pending.some((item) => Number(item?.updateId) === updateId)) {
       pending.push({ updateId, update, attempts: 0, nextRetryAt: 0 });
@@ -2648,8 +2657,7 @@ async function processTelegramPersonalStartUpdateIfWatching(token, updates, sess
   }
 
   for (const item of [...pending].sort((a, b) => Number(a.updateId) - Number(b.updateId))) {
-    const messageDate = Number(item.update?.message?.date) || 0;
-    if (minimumStartDate && messageDate && messageDate < minimumStartDate) {
+    if (!isTelegramPersonalStartUpdate(item.update, adminUserId, minimumStartDate)) {
       const remaining = pending.filter((candidate) => Number(candidate?.updateId) !== Number(item.updateId));
       pending.splice(0, pending.length, ...remaining);
       await chrome.storage.local.set({ [TELEGRAM_KEYS.pendingStartUpdates]: pending });
@@ -2673,46 +2681,47 @@ async function processTelegramPersonalStartUpdateIfWatching(token, updates, sess
   }
 }
 
+function getTelegramSettingsCommand(message) {
+  const text = String(message?.text || "").trim();
+  if (/^\/start(?:@\w+)?(?:\s+[^\s]+)?$/i.test(text)) return "start";
+  const buttonText = text.replace(/[\uFE0E\uFE0F\u200D]/g, "").replace(/\s+/g, "");
+  if (buttonText === "打开设置" || buttonText === "⚙打开设置") return "open";
+  if (buttonText === "收起键盘") return "hide";
+  return "";
+}
+
 async function processTelegramSettingsUpdates(token, updates, settingsContext = {}) {
   const state = await chrome.storage.local.get({
-    [TELEGRAM_KEYS.targets]: [],
-    [TELEGRAM_KEYS.managedTopics]: [],
+    [TELEGRAM_KEYS.adminUserId]: "",
     [TELEGRAM_KEYS.settingsTopics]: [],
-    [TELEGRAM_PERSONAL_START_REPLIED_UPDATE_ID_KEY]: 0,
-    telegramSilentPushEnabled: false
+    [TELEGRAM_PERSONAL_START_REPLIED_UPDATE_ID_KEY]: 0
   });
+  const adminUserId = getTelegramAdminUserId(state);
+  if (!adminUserId) return;
   let lastStartUpdateId = Number(state[TELEGRAM_PERSONAL_START_REPLIED_UPDATE_ID_KEY]) || 0;
-  const targets = Array.isArray(state[TELEGRAM_KEYS.targets]) ? state[TELEGRAM_KEYS.targets] : [];
   const orderedUpdates = [...updates].sort((a, b) => Number(a.update_id) - Number(b.update_id));
   const sessionStartedAt = Number(settingsContext.settingsSessionStartedAt) || 0;
 
   for (const update of orderedUpdates) {
     const message = update?.message;
     const updateId = Number(update?.update_id) || 0;
-    if (!message || updateId <= lastStartUpdateId || message.chat?.type !== "private") continue;
-    const messageText = String(message.text || "").trim();
-    const isStartCommand = /^\/start(?:@\w+)?(?:\s+[^\s]+)?$/i.test(messageText);
-    const normalizedButtonText = messageText.replace(/[\uFE0E\uFE0F\u200D]/g, "").replace(/\s+/g, "");
-    const isSettingsButton = normalizedButtonText === "打开设置" || normalizedButtonText === "⚙打开设置";
-    const isHideKeyboardButton = normalizedButtonText === "收起键盘";
-    if (!isStartCommand && !isSettingsButton && !isHideKeyboardButton) continue;
+    if (!isTelegramAdminPrivateChat(message?.chat, message?.from, adminUserId) || updateId <= lastStartUpdateId) continue;
+    const command = getTelegramSettingsCommand(message);
+    if (!command) continue;
     const messageDate = Number(message.date) || 0;
     if (sessionStartedAt && (!messageDate || messageDate < sessionStartedAt)) continue;
-    const chatId = String(message.chat.id || "");
-    const isConfiguredTarget = targets.some((target) => target?.type !== "direct"
-      && String(target?.chatId || "") === chatId);
-    if (!isConfiguredTarget) continue;
+    const chatId = String(message.chat.id);
 
     try {
-      if (isHideKeyboardButton) {
+      if (command === "hide") {
         const configuredSettingsTopic = (Array.isArray(state[TELEGRAM_KEYS.settingsTopics])
           ? state[TELEGRAM_KEYS.settingsTopics] : [])
           .find((topic) => String(topic.chatId) === chatId);
-        await removeTelegramSettingsReplyKeyboard(token, chatId, configuredSettingsTopic, message.message_thread_id);
-      } else if (isStartCommand) {
-        await ensureTelegramSettingsEntry(token, chatId);
+        await removeTelegramSettingsReplyKeyboard(token, chatId, configuredSettingsTopic, {
+          messageThreadId: message.message_thread_id
+        });
       } else {
-        await showTelegramSettingsHome(token, chatId);
+        await showTelegramSettingsHome(token, chatId, { refreshKeyboard: command === "start" });
       }
       lastStartUpdateId = updateId;
       await chrome.storage.local.set({ [TELEGRAM_PERSONAL_START_REPLIED_UPDATE_ID_KEY]: updateId });
@@ -2725,11 +2734,12 @@ async function processTelegramSettingsUpdates(token, updates, settingsContext = 
 
   if (settingsContext.allowSettingsCallbacks !== true) return;
   for (const update of orderedUpdates) {
-    if (!update?.callback_query) continue;
+    const callback = update?.callback_query;
+    if (!isTelegramAdminPrivateChat(callback?.message?.chat, callback?.from, adminUserId)) continue;
     try {
-      await processTelegramSettingsCallback(token, update.callback_query);
+      await processTelegramSettingsCallback(token, callback);
     } catch (error) {
-      await answerTelegramCallbackQuery(token, update.callback_query.id, String(error?.message || "设置操作失败").slice(0, 180), true);
+      await answerTelegramCallbackQuery(token, callback.id, String(error?.message || "设置操作失败").slice(0, 180), true);
     }
   }
 }
@@ -2985,8 +2995,10 @@ async function updateTelegramSettingsMenuMessageId(chatId, topicId, messageId) {
   await chrome.storage.local.set({ [TELEGRAM_KEYS.settingsTopics]: nextTopics });
 }
 
-async function showTelegramSettingsHome(token, chatId) {
-  const topic = await ensureTelegramSettingsEntry(token, chatId);
+async function showTelegramSettingsHome(token, chatId, { refreshKeyboard = false } = {}) {
+  const savedTopic = await getOrCreateTelegramSettingsTopic(token, chatId);
+  const configuredTopic = await ensureTelegramSettingsCommandMenu(token, chatId, savedTopic);
+  const topic = await ensureTelegramSettingsReplyKeyboard(token, chatId, configuredTopic, { refreshKeyboard });
   const settings = await chrome.storage.local.get({ telegramSilentPushEnabled: false });
   if (Number(topic.menuMessageId) > 0) {
     try {
@@ -3005,14 +3017,6 @@ async function showTelegramSettingsHome(token, chatId) {
     0,
     buildTelegramSettingsHomeScreen(settings.telegramSilentPushEnabled === true)
   );
-}
-
-async function ensureTelegramSettingsEntry(tokenValue, chatIdValue) {
-  const token = String(tokenValue || "").trim();
-  const chatId = String(chatIdValue || "").trim();
-  let topic = await getOrCreateTelegramSettingsTopic(token, chatId);
-  topic = await ensureTelegramSettingsCommandMenu(token, chatId, topic);
-  return ensureTelegramSettingsReplyKeyboard(token, chatId, topic);
 }
 
 async function ensureTelegramSettingsCommandMenu(tokenValue, chatIdValue, topic) {
@@ -3057,11 +3061,15 @@ async function ensureTelegramSettingsCommandMenu(tokenValue, chatIdValue, topic)
   }
 }
 
-async function ensureTelegramSettingsReplyKeyboard(tokenValue, chatIdValue, topic) {
+async function ensureTelegramSettingsReplyKeyboard(tokenValue, chatIdValue, topic, { refreshKeyboard = false } = {}) {
   const token = String(tokenValue || "").trim();
   const chatId = String(chatIdValue || "").trim();
   if (!token || !chatId || !topic?.topicId) return topic;
-  if (Number(topic.replyKeyboardMessageId) > 0 && Number(topic.replyKeyboardVersion) >= 4) return topic;
+  if (refreshKeyboard) {
+    await removeTelegramSettingsReplyKeyboard(token, chatId, topic, { text: "已清除底部键盘。" });
+  } else if (Number(topic.replyKeyboardMessageId) > 0 && Number(topic.replyKeyboardVersion) >= 4) {
+    return topic;
+  }
 
   const payload = {
     chat_id: chatId,
@@ -3101,14 +3109,16 @@ async function ensureTelegramSettingsReplyKeyboard(tokenValue, chatIdValue, topi
   return updated;
 }
 
-async function removeTelegramSettingsReplyKeyboard(tokenValue, chatIdValue, topic, messageThreadIdValue = 0) {
+async function removeTelegramSettingsReplyKeyboard(
+  tokenValue, chatIdValue, topic, { messageThreadId = 0, text = "设置入口已移到聊天菜单。" } = {}
+) {
   const token = String(tokenValue || "").trim();
   const chatId = String(chatIdValue || "").trim();
   if (!token || !chatId) return;
-  const threadId = String(messageThreadIdValue || topic?.topicId || "").trim();
+  const threadId = String(messageThreadId || topic?.topicId || "").trim();
   const payload = {
     chat_id: chatId,
-    text: "设置入口已移到聊天菜单。",
+    text,
     disable_notification: await shouldSendTelegramSilently(),
     reply_markup: { remove_keyboard: true }
   };
@@ -3281,9 +3291,8 @@ async function processTelegramSettingsCallback(token, callback) {
   const message = callback?.message;
   const chatId = String(message?.chat?.id || "");
   const topicId = String(message?.message_thread_id || "");
-  const callbackUserId = String(callback?.from?.id || "");
   const data = String(callback?.data || "");
-  if (!message || !chatId || !topicId || callbackUserId !== chatId || !data.startsWith(TELEGRAM_SETTINGS_CALLBACK_PREFIX)) {
+  if (!topicId || !data.startsWith(TELEGRAM_SETTINGS_CALLBACK_PREFIX)) {
     await answerTelegramCallbackQuery(token, callback?.id, "无效的设置操作", true);
     return;
   }
@@ -3462,7 +3471,8 @@ async function processTelegramManagedTopicUpdates(token, updates) {
   for (const updateGroup of groupTelegramManagedTopicUpdates(orderedUpdates)) {
     const pendingUpdates = updateGroup.filter((update) => {
       const updateId = String(Number(update?.update_id) || "");
-      return updateId && !processedUpdateIds.has(updateId) && !failedUpdateIds.has(updateId);
+      return updateId && !processedUpdateIds.has(updateId) && !failedUpdateIds.has(updateId)
+        && !getTelegramSettingsCommand(update?.message);
     });
     if (pendingUpdates.length === 0) continue;
     const message = pendingUpdates.map((update) => update?.message).find(Boolean);
@@ -3506,7 +3516,7 @@ async function processTelegramManagedTopicUpdates(token, updates) {
     if (monitor[TELEGRAM_KEYS.paused] === true) break;
     const pendingUpdates = queueItem.updates.filter((update) => {
       const updateId = String(Number(update?.update_id) || "");
-      return updateId && !processedUpdateIds.has(updateId);
+      return updateId && !processedUpdateIds.has(updateId) && !getTelegramSettingsCommand(update?.message);
     });
     if (pendingUpdates.length === 0) {
       pendingQueue = pendingQueue.filter((item) => item.key !== queueItem.key);
@@ -4067,14 +4077,11 @@ async function getTelegramBotLink() {
   return `https://t.me/${bot.username}?start=nodeseek_helper`;
 }
 
-function findTelegramPersonalStartUpdate(updates, sinceSeconds = 0) {
-  return [...updates].reverse().find((update) => {
-    const message = update.message;
-    const messageDate = Number(message?.date) || 0;
-    return message?.chat?.type === "private"
-      && (!sinceSeconds || !messageDate || messageDate >= sinceSeconds)
-      && /^\/start(?:@\w+)?(?:\s+[\w-]+)?$/i.test(String(message.text || "").trim());
-  });
+function isTelegramPersonalStartUpdate(update, adminUserId, sinceSeconds = 0) {
+  const message = update?.message;
+  return isTelegramAdminPrivateChat(message?.chat, message?.from, adminUserId)
+    && (!sinceSeconds || Number(message.date) >= sinceSeconds)
+    && getTelegramSettingsCommand(message) === "start";
 }
 
 function extractTelegramDirectTopicUpdates(updates) {
@@ -4115,9 +4122,10 @@ async function cacheTelegramDirectTopicUpdates(updates) {
 }
 
 async function startTelegramPersonalStartWatch() {
-  const config = await chrome.storage.local.get(TELEGRAM_KEYS.token);
+  const config = await chrome.storage.local.get({ [TELEGRAM_KEYS.token]: "", [TELEGRAM_KEYS.adminUserId]: "" });
   const token = String(config[TELEGRAM_KEYS.token] || "").trim();
   if (!token) throw new Error("请先填写并保存 Bot Token");
+  if (!getTelegramAdminUserId(config)) throw new Error("请先填写管理员 TG ID");
 
   const startedAt = Date.now();
   await chrome.storage.local.set({
@@ -4159,15 +4167,17 @@ async function checkTelegramPersonalStartWatch() {
 }
 
 async function registerTelegramPersonalStartUpdate(token, update) {
-  const chatId = String(update.message.chat.id || "");
-  const updateId = Number(update.update_id) || 0;
-  if (!chatId || !updateId) return;
+  const updateId = Number(update?.update_id) || 0;
+  if (!updateId) return;
 
   const state = await chrome.storage.local.get({
+    [TELEGRAM_KEYS.adminUserId]: "",
     [TELEGRAM_PERSONAL_START_REPLIED_UPDATE_ID_KEY]: 0,
     [TELEGRAM_KEYS.targets]: [],
     [TELEGRAM_PENDING_PERSONAL_TARGET_NAME_KEY]: "个人聊天"
   });
+  const chatId = getTelegramAdminUserId(state);
+  if (!isTelegramPersonalStartUpdate(update, chatId)) return;
   const lastRepliedUpdateId = Number(state[TELEGRAM_PERSONAL_START_REPLIED_UPDATE_ID_KEY]) || 0;
   const targets = Array.isArray(state[TELEGRAM_KEYS.targets]) ? [...state[TELEGRAM_KEYS.targets]] : [];
   const existingTarget = targets.find((target) => target?.type !== "direct" && String(target?.chatId || "") === chatId);
@@ -4201,11 +4211,7 @@ async function registerTelegramPersonalStartUpdate(token, update) {
 
   if (updateId <= lastRepliedUpdateId) return;
   try {
-    if (targetAdded) {
-      await ensureTelegramSettingsEntry(token, chatId);
-    } else {
-      await sendTelegramMessage(token, { type: "personal", chatId }, "推送目标已满，请返回插件移除一个目标后重试。");
-    }
+    await showTelegramSettingsHome(token, chatId, { refreshKeyboard: true });
     await chrome.storage.local.set({ [TELEGRAM_PERSONAL_START_REPLIED_UPDATE_ID_KEY]: updateId });
   } catch (error) {
     chrome.runtime.sendMessage({

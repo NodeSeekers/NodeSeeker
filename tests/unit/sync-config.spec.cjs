@@ -89,6 +89,7 @@ test("configuration schema covers settings, Telegram rules, and topic mappings",
 test("importing a legacy partial config preserves current settings and topic mappings", async () => {
   const currentConfig = {
     telegramBotToken: "saved-token",
+    telegramAdminUserId: "123456",
     telegramTargets: [{ chatId: "-100123", topicId: "55", enabled: false }],
     telegramManagedTopics: [{ nsUserId: "42", topicId: "99" }],
     telegramSettingsTopics: [{ chatId: "-100123", topicId: "77" }],
@@ -101,6 +102,7 @@ test("importing a legacy partial config preserves current settings and topic map
   );
 
   expect(imported.telegramBotToken).toBe("saved-token");
+  expect(imported.telegramAdminUserId).toBe("123456");
   expect(imported.telegramTargets).toEqual(currentConfig.telegramTargets);
   expect(imported.telegramManagedTopics).toEqual(currentConfig.telegramManagedTopics);
   expect(imported.telegramSettingsTopics).toEqual(currentConfig.telegramSettingsTopics);
@@ -117,6 +119,7 @@ test("config export and restore round-trip content and Telegram rules", async ()
     telegramSystemLikeNotificationsEnabled: true,
     telegramMonitorPaused: true,
     telegramBotToken: "test-token",
+    telegramAdminUserId: "123456",
     telegramTargets: [{ id: "target-1", chatId: "123456", topicId: "77", enabled: false }],
     telegramManagedTopics: [{ nsUserId: "42", topicId: "99", name: "someone" }],
     telegramSettingsTopics: [{ chatId: "123456", topicId: "88", name: "Settings" }],
@@ -145,6 +148,7 @@ test("config export and restore round-trip content and Telegram rules", async ()
     "telegramKeywordRules",
     "telegramBlockedKeywords",
     "telegramBoardSlugs",
+    "telegramAdminUserId",
     "telegramTargets",
     "telegramManagedTopics",
     "telegramSettingsTopics",
