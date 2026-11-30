@@ -75,6 +75,8 @@
 
 ## 🔐 配置与隐私
 
-扩展设置保存在本机浏览器。配置导出文件可能包含 NodeImage API Key、✈️ Telegram Bot Token 和接收目标，请勿公开分享。启用 ✈️ Telegram 通知后，符合规则的私信或新帖信息会发送到你配置的 ✈️ Telegram 目标。
+扩展设置保存在本机浏览器。配置导出文件可能包含 NodeImage API Key、旧版 Telegram Bot Token 和接收目标，请勿公开分享。
+
+在扩展的「Telegram 通知 → Go 中继」中填写 WSS 地址和配对码。扩展负责读取和发送 NodeSeek 消息，并决定 Telegram 的通知目标、话题、菜单和重试。Go 保存 Bot Token、执行 Telegram 请求并返回投递回执。扩展离线时，Go 保留通过 Webhook 收到的更新。旧版的设置和话题可从「Go 中继」中导入。 配对后的 Go 通过 WSS 接收并加密保存「图床配置」中的 NodeImage API Key。Go 上传失败时，扩展使用浏览器中的 NodeImage 登录状态。
 
 🙏 再次感谢 **NodeSeek Helper** 作者[zhu0823](https://www.nodeseek.com/post-810553-1)大佬。

@@ -14,57 +14,20 @@ async function uploadImage(payload) {
     type: blob.type || payload.type || "application/octet-stream"
   });
   const uploadFieldName = options.uploadFieldName || DEFAULT_OPTIONS.uploadFieldName;
-  const formData = new FormData();
-  formData.append(uploadFieldName, file, fileName);
-
-  const apiKey = String(options.apiKey || "").trim();
-  let apiResponse = null;
-  let apiResponseText = "";
-  let apiRequestError = "";
-
-  if (apiKey) {
-    try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort("timeout"), 30_000);
-      try {
-        apiResponse = await fetch(DEFAULT_OPTIONS.uploadEndpoint, {
-          method: "POST",
-          headers: {
-            "Accept": "application/json",
-            "X-API-Key": apiKey
-          },
-          body: formData,
-          credentials: "omit",
-          redirect: "error",
-          signal: controller.signal
-        });
-        apiResponseText = await apiResponse.text();
-      } finally {
-        clearTimeout(timeoutId);
-      }
-    } catch (error) {
-      apiRequestError = String(error?.message || error || "网络请求失败");
-    }
-  } else {
-    apiRequestError = "未配置 NodeImage API Key";
+  let imageUrl;
+  let relayError;
+  try {
+    imageUrl = await uploadImageThroughGoRelay(file);
+  } catch (error) {
+    relayError = error;
   }
-
-  let imageUrl = "";
-  if (apiResponse?.ok) {
-    const responseBody = parseResponse(apiResponseText);
-    imageUrl = extractImageUrl(responseBody);
-    if (!imageUrl) {
-      throw new Error("API 上传成功，但响应中没有识别到图片 URL");
-    }
-  } else {
-    const apiFailure = apiResponse
-      ? formatHttpError(apiResponse, parseResponse(apiResponseText), apiResponseText, file)
-      : apiRequestError;
+  if (!imageUrl) {
     try {
       imageUrl = await uploadImageViaNodeImagePage(file, uploadFieldName);
     } catch (error) {
       const cookieFailure = String(error?.message || error || "未知错误").slice(0, 240);
-      throw new Error(`API 上传失败：${apiFailure}；Cookie 回退失败：${cookieFailure}`);
+      const goFailure = String(relayError?.message || "Go 中继未连接").slice(0, 240);
+      throw new Error(`Go 图床上传失败：${goFailure}；浏览器回退失败：${cookieFailure}`);
     }
   }
 
@@ -74,13 +37,16 @@ async function uploadImage(payload) {
   };
 }
 
-async function uploadImageViaNodeImagePage(file, fieldName) {
-  const fileBytes = new Uint8Array(await file.arrayBuffer());
+function bytesToImageBase64(bytes) {
   let binary = "";
-  for (let offset = 0; offset < fileBytes.length; offset += 0x8000) {
-    binary += String.fromCharCode(...fileBytes.subarray(offset, offset + 0x8000));
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
   }
-  const base64 = btoa(binary);
+  return btoa(binary);
+}
+
+async function uploadImageViaNodeImagePage(file, fieldName) {
+  const base64 = bytesToImageBase64(new Uint8Array(await file.arrayBuffer()));
   let temporaryTabId = 0;
 
   try {

@@ -43,5 +43,26 @@ const BACKUP_OMITTED_LOCAL_KEYS = Object.freeze([
 ]);
 
 const BACKUP_LOCAL_KEYS_PRESERVED_ON_RESTORE = Object.freeze([
-  "nshPreloadedConfigImported"
+  "nshPreloadedConfigImported",
+  "goRelay",
+  "goRelayCursor",
+  "goRelaySystemPeers",
+  "goRelayTargetBaseline",
+  "goRelayReceipts",
+  "goRelayEchoes",
+  "goRelayLegacyMigration",
+  "goRelayLegacyTransportMigration",
+  "relayTelegramOperationRetry",
+  "relayTelegramTopicList",
+  "relayTelegramTopicRead",
+  "relayTelegramSettingsMenus",
+  "relayTelegramDialogSelections",
+  "relayTelegramInboxImages",
+  "relayTelegramCommentDestinations"
 ]);
+
+function retainTelegramPersonalTargets(value) {
+  if (!Array.isArray(value)) return [];
+  // Legacy channel destinations are retired on this branch.
+  return value.filter((item) => item && item.type !== "direct" && /^[1-9]\d*$/.test(String(item.chatId || "").trim()));
+}

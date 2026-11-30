@@ -6,16 +6,33 @@ async function exportConfig() {
   }, exportConfigFile);
 }
 
+async function readTelegramRelayBackup() {
+  try {
+    const view = await requestGoRelay("status");
+    const status = view?.status;
+    if (view?.connected && status?.configured && Number(status.bot_id) > 0 && Number(status.admin_id) > 0) {
+      const notifications = { ...status.notifications };
+      delete notifications.direct;
+      return { botId: status.bot_id, adminId: status.admin_id, notifications: { ...notifications, silent: status.silent } };
+    }
+  } catch (_error) {
+    // The standalone settings remain available even when the relay is disconnected.
+  }
+  return null;
+}
+
 async function exportConfigFile() {
   try {
     const saved = await chrome.storage.local.get(null);
     const options = normalizeConfigBackupOptions(saved);
+    const telegramRelay = await readTelegramRelayBackup();
     downloadJsonFile({
       schema: BACKUP_CONFIG_SCHEMA,
       version: BACKUP_CONFIG_VERSION,
       extensionVersion: chrome.runtime.getManifest().version,
       exportedAt: new Date().toISOString(),
-      options
+      options,
+      ...(telegramRelay && { telegramRelay })
     }, `nodeseeker-helper-config-${formatSyncFileTimestamp()}.json`);
     showToast("已导出配置");
   } catch (error) {
@@ -35,6 +52,7 @@ async function exportFullBackupFile() {
   try {
     const saved = await chrome.storage.local.get(null);
     const options = normalizeConfigBackupOptions(saved);
+    const telegramRelay = await readTelegramRelayBackup();
     const omittedKeys = new Set([
       ...BACKUP_OMITTED_LOCAL_KEYS,
       ...CONFIG_BACKUP_KEYS,
@@ -52,7 +70,8 @@ async function exportFullBackupFile() {
       configuration: {
         schema: BACKUP_CONFIG_SCHEMA,
         version: BACKUP_CONFIG_VERSION,
-        options
+        options,
+        ...(telegramRelay && { telegramRelay })
       },
       localState,
       database
@@ -109,9 +128,9 @@ async function restoreBackupFromFile(event) {
 async function restoreConfigBackup(payload) {
   try {
     const options = await buildConfigImportOptions(payload);
-    await sendExtensionMessage("data:restoreConfig", { configuration: options });
+    const result = await sendExtensionMessage("data:restoreConfig", { configuration: options, telegramRelay: payload.telegramRelay });
     await refreshAfterBackupRestore();
-    showToast("已恢复配置");
+    showToast(result.relayWarning ? "已恢复本地配置，Go 通知设置：" + result.relayWarning : "已恢复配置", result.relayWarning ? "error" : undefined);
   } catch (error) {
     showToast(formatToastError(error, "恢复配置失败"), "error");
   }
@@ -124,11 +143,13 @@ async function restoreFullBackupFile(payload) {
     const database = validateFullBackupDatabase(payload.database);
     const result = await sendExtensionMessage("data:restoreFullBackup", {
       configuration: options,
+      telegramRelay: payload.configuration.telegramRelay,
       localState,
       database
     });
     await refreshAfterBackupRestore();
-    showToast(`已完整恢复：${result.importedCount} 条资料`);
+    const summary = "已完整恢复 " + result.importedCount + " 条资料";
+    showToast(result.relayWarning ? summary + "，Go 通知设置：" + result.relayWarning : summary, result.relayWarning ? "error" : undefined);
   } catch (error) {
     showToast(formatToastError(error, "完整恢复失败"), "error");
   }
@@ -146,7 +167,9 @@ async function restoreLegacyDatabaseBackup(payload) {
 
 async function refreshAfterBackupRestore() {
   applyOptionsSnapshot(await readStoredOptions());
-  await restoreTelegramConfig();
+  const relay = await requestGoRelay("status").catch(() => null);
+  if (relay?.paired) await renderGoRelay(relay, true);
+  else await restoreTelegramConfig();
   await renderLocalDatabaseViews();
   const telegramHistory = await chrome.storage.local.get({ telegramRssHistory: [] });
   renderTelegramHistory(telegramHistory.telegramRssHistory);
@@ -267,6 +290,7 @@ function normalizeConfigBackupOptions(value) {
   });
   const extras = Object.fromEntries(Object.entries(CONFIG_BACKUP_EXTRA_DEFAULTS).map(([key, fallback]) => {
     const item = Object.hasOwn(raw, key) ? raw[key] : fallback;
+    if (key === "telegramTargets") return [key, retainTelegramPersonalTargets(item)];
     if (Array.isArray(fallback)) return [key, Array.isArray(item) ? item : []];
     if (typeof fallback === "number") {
       const number = Number(item);

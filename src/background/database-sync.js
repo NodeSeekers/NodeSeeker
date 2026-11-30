@@ -80,38 +80,41 @@ function clearFullBackupRestoreJournal() {
     requestToPromise(meta.delete(FULL_BACKUP_RESTORE_JOURNAL_KEY)));
 }
 
-async function restoreBackupConfiguration(configuration) {
+async function restoreBackupConfiguration(configuration, telegramRelay) {
   if (!isImportObject(configuration)) throw new Error("配置备份格式不正确");
   await backupRecoveryAtStartup;
   if (fullBackupRestoreInProgress) throw new Error("正在恢复备份，请稍后重试");
   fullBackupRestoreInProgress = true;
+  let relayWarning = "";
   try {
-    await Promise.allSettled([...activeBackgroundOperations]);
+    await Promise.allSettled([...activeBackgroundOperations, ...goRelayBackupWork()]);
     const old = await chrome.storage.local.get({ telegramBotToken: "", telegramTargets: [] });
-    await chrome.storage.local.set(configuration);
+    const preserved = new Set(BACKUP_LOCAL_KEYS_PRESERVED_ON_RESTORE);
+    await chrome.storage.local.set(Object.fromEntries(Object.entries(configuration).filter(([key]) => !preserved.has(key))));
     await chrome.storage.local.remove(["telegramMentionReplyNotificationsEnabled", "telegramChatId"]);
-    if (old.telegramBotToken !== configuration.telegramBotToken
-        || JSON.stringify(old.telegramTargets) !== JSON.stringify(configuration.telegramTargets)) {
+    if (!(await getGoRelaySettings()).token && (old.telegramBotToken !== configuration.telegramBotToken
+        || JSON.stringify(old.telegramTargets) !== JSON.stringify(configuration.telegramTargets))) {
       await chrome.storage.local.remove([
         ...(old.telegramBotToken !== configuration.telegramBotToken ? ["telegramPersonalStartOffset"] : []),
         "telegramProcessedTopicUpdateIds",
         "telegramPendingTopicUpdates", "telegramPendingTopicImageMarkdowns", "telegramPendingTopicReadUserIds",
-        "telegramPendingPersonalStartUpdates", "telegramPendingDirectTopics",
+        "telegramPendingPersonalStartUpdates",
         "telegramOutgoingMessageEchoes", "telegramOutgoingMessageReadStatuses",
         "telegramDeliveryReceipts", "telegramActivityCommentReceipts", "telegramRetryStates", "telegramUpdatesRetryState"
       ]);
     }
+    relayWarning = await restoreGoRelayNotificationPolicy(configuration, telegramRelay);
   } finally {
     fullBackupRestoreInProgress = false;
     resumeBackgroundAfterBackupRestore();
   }
-  return { imported: true };
+  return { imported: true, relayWarning };
 }
 
 function resumeBackgroundAfterBackupRestore() {
   scheduleLuckyNotificationAlarmSync();
   scheduleProfileRetentionPrune(true);
-  runBackgroundOperation(() => scheduleTelegramMonitorAlarm({ checkImmediately: true })).catch(() => {});
+  if (typeof startGoRelay === "function") runBackgroundOperation(startGoRelay).catch(() => {});
   runBackgroundOperation(scheduleAutoAttendanceAlarm).catch(() => {});
 }
 
@@ -140,7 +143,7 @@ async function restoreFullBackup(payload) {
     throw new Error(`完整备份中有 ${normalized.skippedCount} 条无法识别的数据；未执行恢复`);
   }
 
-  const omittedKeys = new Set(BACKUP_OMITTED_LOCAL_KEYS);
+  const omittedKeys = new Set([...BACKUP_OMITTED_LOCAL_KEYS, ...BACKUP_LOCAL_KEYS_PRESERVED_ON_RESTORE]);
   const nextLocalState = Object.fromEntries(Object.entries({
     ...payload.localState,
     ...payload.configuration
@@ -153,14 +156,16 @@ async function restoreFullBackup(payload) {
   let previousLocalState;
   let databaseReplaced = false;
   let recoveryRequired = false;
+  let relayWarning = "";
   try {
-    await Promise.allSettled([...activeBackgroundOperations]);
+    await Promise.allSettled([...activeBackgroundOperations, ...goRelayBackupWork()]);
     previousDatabase = await exportDatabaseData();
     previousLocalState = await chrome.storage.local.get(null);
     await writeNormalizedDatabase(normalized, true, nextLocalState);
     databaseReplaced = true;
     await replaceLocalStorageState(nextLocalState, true);
     await clearFullBackupRestoreJournal();
+    relayWarning = await restoreGoRelayNotificationPolicy(payload.configuration, payload.telegramRelay);
   } catch (error) {
     if (databaseReplaced) {
       try {
@@ -182,6 +187,7 @@ async function restoreFullBackup(payload) {
   return {
     imported: true,
     importedCount: normalized.importedCount,
+    relayWarning,
     skippedCount: 0,
     counts: normalized.counts
   };
@@ -205,6 +211,17 @@ async function writeNormalizedDatabase(normalized, replace, localState, markPrel
 
 async function replaceLocalStorageState(values, markPreloadedConfigImported) {
   const replacement = { ...values };
+  const current = await chrome.storage.local.get(null);
+  const kept = markPreloadedConfigImported ? new Set(BACKUP_LOCAL_KEYS_PRESERVED_ON_RESTORE) : new Set();
+  if (markPreloadedConfigImported && current.goRelay?.token) {
+    for (const key of [
+      "telegramMentionReplyCursors", "telegramRssSeenIds", "telegramRssPendingPosts", "telegramRssInitialized",
+      "telegramDeliveryReceipts", "telegramActivityCommentReceipts", "telegramRetryStates",
+      "telegramPendingTopicUpdates", "telegramPendingTopicImageMarkdowns", "telegramPendingTopicReadUserIds",
+      "telegramPendingPersonalStartUpdates", "telegramProcessedTopicUpdateIds"
+    ]) kept.add(key);
+  }
+  for (const key of kept) delete replacement[key];
   if (markPreloadedConfigImported) {
     replacement.nshPreloadedConfigImported = true;
   }
@@ -216,8 +233,7 @@ async function replaceLocalStorageState(values, markPreloadedConfigImported) {
     nshBackupRestoreInProgress: true
   });
 
-  const current = await chrome.storage.local.get(null);
-  const keysToRemove = Object.keys(current).filter((key) => !Object.hasOwn(replacement, key)
+  const keysToRemove = Object.keys(current).filter((key) => !Object.hasOwn(replacement, key) && !kept.has(key)
     && key !== "nshBackupRestoreInProgress" && key !== "telegramMonitorPaused");
   if (keysToRemove.length > 0) await chrome.storage.local.remove(keysToRemove);
 

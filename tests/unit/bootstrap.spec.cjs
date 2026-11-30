@@ -3,69 +3,58 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-const source = fs.readFileSync(path.resolve(__dirname, "../../src/background/bootstrap.js"), "utf8");
+const root = path.resolve(__dirname, "../..");
+const source = fs.readFileSync(path.join(root, "src/background/bootstrap.js"), "utf8");
+const manifest = JSON.parse(fs.readFileSync(path.join(root, "manifest.json"), "utf8"));
 
-function extractFunction(name) {
-  let start = source.indexOf(`function ${name}(`);
-  if (source.slice(start - 6, start) === "async ") start -= 6;
-  const end = source.indexOf("\n}", start) + 2;
-  return source.slice(start, end);
-}
-
-test("startup preserves all NodeSeek cursors when offline sync is enabled and resets them when disabled", async () => {
-  const scheduled = [];
-  const storage = {};
+test("relay builds clear old alarms and do not expose direct Telegram actions", async () => {
+  const alarms = [];
+  const starts = [];
+  let onMessage;
+  const hook = { addListener() {} };
   const sandbox = vm.createContext({
     chrome: {
-      storage: { local: {
-        get: async (defaults) => ({ ...defaults, ...storage })
-      } }
+      runtime: { onInstalled: hook, onStartup: hook, onMessage: { addListener: fn => { onMessage = fn; } } },
+      action: { onClicked: hook }, notifications: { onClicked: hook },
+      alarms: {
+        onAlarm: hook,
+        getAll: async () => ["nshTelegram:monitor", "nshTelegram:updates-watchdog", "goRelayReconnect", "nshLucky:next"]
+          .map(name => ({ name })),
+        clear: async name => { alarms.push(name); }
+      },
+      storage: { onChanged: hook }
     },
-    scheduleTelegramMonitorAlarm: async (options) => scheduled.push(options),
-    console: { warn: () => {} }
+    backupRecoveryAtStartup: null,
+    recoverInterruptedFullBackup: async () => {},
+    runBackgroundOperation: async fn => fn(),
+    startGoRelay: async () => starts.push("relay"),
+    discardLegacyStorage: async () => {},
+    scheduleLuckyNotificationAlarmSync() {},
+    scheduleProfileRetentionPrune() {},
+    scheduleAutoAttendanceAlarm: async () => {},
+    handleMessage: async message => message.type,
+    console
   });
-  vm.runInContext(extractFunction("scheduleTelegramMonitorForLifecycle"), sandbox);
-
-  await vm.runInContext("scheduleTelegramMonitorForLifecycle({ checkImmediately: true })", sandbox);
-  storage.telegramOfflineMessageSyncEnabled = false;
-  await vm.runInContext("scheduleTelegramMonitorForLifecycle({ checkImmediately: true })", sandbox);
-
-  expect(scheduled).toEqual([
-    { resetMessageBaseline: false, resetMentionBaseline: false, resetReplyBaseline: false, resetPostBaseline: false, checkImmediately: true },
-    { resetMessageBaseline: true, resetMentionBaseline: true, resetReplyBaseline: true, resetPostBaseline: true, checkImmediately: true }
-  ]);
+  vm.runInContext(source, sandbox);
+  await sandbox.backupRecoveryAtStartup;
+  await new Promise(setImmediate);
+  expect(alarms.sort()).toEqual(["nshTelegram:monitor", "nshTelegram:updates-watchdog"]);
+  expect(starts).toEqual(["relay"]);
+  const response = await new Promise(resolve => onMessage({ type: "telegram:test" }, {}, resolve));
+  expect(response.result).toBe("telegram:test");
+  expect(manifest.host_permissions).not.toContain("https://api.telegram.org/*");
 });
 
-test("a fresh extension session runs an immediate Telegram catch-up and respects offline-message sync", async () => {
-  const session = {};
-  const scheduled = [];
-  const sandbox = vm.createContext({
-    chrome: {
-      storage: {
-        session: {
-          get: async (defaults) => ({ ...defaults, ...session }),
-          set: async (values) => Object.assign(session, values)
-        },
-        local: {
-          get: async (defaults) => ({ ...defaults, telegramOfflineMessageSyncEnabled: false })
-        }
-      }
-    },
-    TELEGRAM_WORKER_SESSION_KEY: "telegramMonitorWorkerSessionInitialized",
-    scheduleTelegramMonitorAlarm: async (options = {}) => scheduled.push({
-      resetMessageBaseline: options.resetMessageBaseline ?? false,
-      checkImmediately: options.checkImmediately ?? false
-    }),
-    console: { warn: () => {} }
-  });
-  vm.runInContext(extractFunction("scheduleTelegramMonitorForLifecycle"), sandbox);
-  vm.runInContext(extractFunction("scheduleTelegramMonitorAlarmForWorkerStart"), sandbox);
-
-  await vm.runInContext("scheduleTelegramMonitorAlarmForWorkerStart()", sandbox);
-  await vm.runInContext("scheduleTelegramMonitorAlarmForWorkerStart()", sandbox);
-
-  expect(scheduled).toEqual([
-    { resetMessageBaseline: true, checkImmediately: true },
-    { resetMessageBaseline: false, checkImmediately: false }
-  ]);
+test("the shipped extension has no direct Telegram transport", () => {
+  for (const folder of ["src", "options"]) {
+    const entries = fs.readdirSync(path.join(root, folder), { recursive: true, withFileTypes: true });
+    for (const item of entries) {
+      if (!item.isFile() || !item.name.endsWith(".js")) continue;
+      const code = fs.readFileSync(path.join(item.parentPath, item.name), "utf8");
+      expect(code, item.name).not.toMatch(/api\.telegram\.org|\bgetUpdates\b|ensureTelegramUpdatesLongPoll/);
+    }
+  }
+  const worker = fs.readFileSync(path.join(root, "src/background.js"), "utf8");
+  expect(worker).not.toContain("telegram-notifications.js");
+  expect(worker).toContain("background/nodeseek-notifications.js");
 });

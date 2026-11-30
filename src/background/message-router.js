@@ -33,7 +33,7 @@ async function handleMessage(message) {
     case "data:importDatabase":
       return importDatabaseData(payload);
     case "data:restoreConfig":
-      return restoreBackupConfiguration(payload.configuration);
+      return restoreBackupConfiguration(payload.configuration, payload.telegramRelay);
     case "data:restoreFullBackup":
       return restoreFullBackup(payload);
     case "data:countGroups":

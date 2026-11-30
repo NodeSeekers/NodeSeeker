@@ -68,9 +68,7 @@
     "https://www.nodeseek.com/*",
     "https://rss.nodeseek.com/*",
     "https://api.drand.sh/*",
-    "https://api.nodeimage.com/*",
-    "https://www.nodeimage.com/*",
-    "https://api.telegram.org/*"
+    "https://www.nodeimage.com/*"
   ],
   "icons": {
     "16": "assets/icon16.png",

@@ -1,8 +1,5 @@
 document.addEventListener("DOMContentLoaded", initOptions);
 let telegramTargets = [];
-let telegramDirectTopics = [];
-let telegramDirectNextOffset = null;
-let selectedTelegramDirectTopic = null;
 let telegramValidatedToken = "";
 let telegramTokenValidationState = "empty";
 let telegramTokenValidationTimer = 0;
@@ -131,36 +128,13 @@ function initOptions() {
   renderVisitHistory();
   renderAbout();
   restoreTelegramConfig();
-  updateTelegramDiagnostics().catch(() => {});
   showPanel("label-panel");
 }
 
-const telegramDiagnosticKeys = ["telegramActivityStatus:at", "telegramActivityStatus:reply", "telegramRssLastCheck", "telegramRssLastError"];
+let telegramSavedPolicy;
+let telegramRenderedRevision;
 
-chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === "local" && telegramDiagnosticKeys.some((key) => changes[key])) updateTelegramDiagnostics().catch(() => {});
-});
-
-async function updateTelegramDiagnostics() {
-  const node = document.querySelector("#telegramActivityDiagnostics");
-  const state = await chrome.storage.local.get(telegramDiagnosticKeys);
-  const labels = { checked: "已检查", pending: "有通知待重试", backoff: "退避中，本轮跳过", failed: "检查失败" };
-  const formatTime = (value) => new Date(value).toLocaleTimeString();
-  const rows = telegramDiagnosticKeys.slice(0, 2).flatMap((key, index) => {
-    const entry = state[key];
-    if (!entry?.at) return [];
-    const lastPush = entry.lastDeliveredAt ? ` · 推送 ${formatTime(entry.lastDeliveredAt)}` : "";
-    const lastRequest = entry.status === "backoff" && entry.lastRequestedAt ? ` · 上次请求 ${formatTime(entry.lastRequestedAt)}` : "";
-    const extra = entry.error ? ` · ${entry.error}`
-      : entry.pendingCount ? ` · ${entry.pendingCount} 条待重试` : "";
-    return [`${index ? "回复" : "提及"} ${formatTime(entry.at)} · ${labels[entry.status] || "未知"}${extra}${lastRequest}${lastPush}`];
-  });
-  if (state.telegramRssLastCheck) rows.push(`RSS ${formatTime(state.telegramRssLastCheck)} · ${state.telegramRssLastError || "已检查"}`);
-  node.textContent = rows.join("\n") || "暂无检查记录";
-  node.style.whiteSpace = "pre-line";
-}
-
-async function restoreTelegramConfig() {
+async function restoreTelegramConfig(relay, { keepToken = false } = {}) {
   const config = await chrome.storage.local.get({
     telegramMessageNotificationsEnabled: true,
     telegramPostNotificationsEnabled: true,
@@ -205,23 +179,44 @@ async function restoreTelegramConfig() {
     });
     await chrome.storage.local.remove("telegramMentionReplyNotificationsEnabled");
   }
-  document.querySelector("#telegramBotToken").value = config.telegramBotToken;
+  if (relay?.configured) {
+    config.telegramAdminUserId = relay.admin_id;
+    config.telegramMonitorPaused = !relay.enabled;
+    config.telegramSilentPushEnabled = relay.silent;
+    const policy = relay.notifications;
+    if (policy?.interval > 0) {
+      config.telegramMessageNotificationsEnabled = policy.private !== false;
+      config.telegramPostNotificationsEnabled = policy.rss;
+      config.telegramSystemFollowNotificationsEnabled = policy.follow;
+      config.telegramSystemFeedNotificationsEnabled = policy.feed;
+      config.telegramSystemLikeNotificationsEnabled = policy.like;
+      config.telegramMonitorIntervalSeconds = policy.interval || 30;
+      config.telegramOfflineMessageSyncEnabled = policy.offline !== false;
+      config.telegramKeywordRules = policy.rules || [];
+      config.telegramBlockedKeywords = policy.blocked || [];
+      config.telegramBoardSlugs = policy.boards || [];
+    }
+  }
+  const tokenField = document.querySelector("#telegramBotToken");
+  if (!keepToken || !tokenField.value || tokenField.value === config.telegramBotToken) {
+    tokenField.value = relay?.configured ? "" : config.telegramBotToken;
+  }
+  tokenField.placeholder = relay?.configured ? "已保存到 Go，留空保留" : "";
   document.querySelector("#telegramAdminUserId").value = config.telegramAdminUserId;
   telegramTargets = normalizeTelegramTargets(config.telegramTargets);
-  if (telegramTargets.length === 0 && config.telegramChatId) {
+  if (telegramTargets.length === 0 && /^[1-9]\d*$/.test(String(config.telegramChatId || "").trim())) {
     telegramTargets = [{
       id: crypto.randomUUID(),
       name: "个人聊天",
       type: "personal",
       chatId: String(config.telegramChatId).trim(),
-      topicId: "",
       enabled: true
     }];
     await chrome.storage.local.set({ telegramTargets });
     await chrome.storage.local.remove("telegramChatId");
   }
   const hasEnabledTarget = telegramTargets.some((target) => target.enabled !== false && target.chatId);
-  if (!config.telegramNotificationDefaultsMigrationV1 && hasEnabledTarget) {
+  if (!relay?.configured && !config.telegramNotificationDefaultsMigrationV1 && hasEnabledTarget) {
     if (config.telegramMessageNotificationsEnabled === false
         && config.telegramPostNotificationsEnabled === false
         && !mentionNotificationsEnabled
@@ -237,8 +232,12 @@ async function restoreTelegramConfig() {
   }
   document.querySelector("#telegramMessageNotificationsEnabled").checked = config.telegramMessageNotificationsEnabled;
   document.querySelector("#telegramPostNotificationsEnabled").checked = config.telegramPostNotificationsEnabled;
-  document.querySelector("#telegramMentionNotificationsEnabled").checked = mentionNotificationsEnabled;
-  document.querySelector("#telegramReplyNotificationsEnabled").checked = replyNotificationsEnabled;
+  const remotePolicy = relay?.notifications;
+  const hasRemotePolicy = remotePolicy?.interval > 0;
+  document.querySelector("#telegramMentionNotificationsEnabled").checked =
+    hasRemotePolicy ? remotePolicy.mention : mentionNotificationsEnabled;
+  document.querySelector("#telegramReplyNotificationsEnabled").checked =
+    hasRemotePolicy ? remotePolicy.reply : replyNotificationsEnabled;
   document.querySelector("#telegramSystemFollowNotificationsEnabled").checked = config.telegramSystemFollowNotificationsEnabled;
   document.querySelector("#telegramSystemFeedNotificationsEnabled").checked = config.telegramSystemFeedNotificationsEnabled;
   document.querySelector("#telegramSystemLikeNotificationsEnabled").checked = config.telegramSystemLikeNotificationsEnabled;
@@ -260,25 +259,26 @@ async function restoreTelegramConfig() {
   renderTelegramOfflineMessageSync(config);
   renderTelegramSilentPush(config);
   renderTelegramHistory(config.telegramRssHistory);
-  renderTelegramManagedTopics(getTelegramManagedTopicEntries(config));
-  syncTelegramTargetFields();
-  const savedToken = String(config.telegramBotToken || "").trim();
-  if (savedToken) {
-    await verifyTelegramToken(savedToken);
-  } else {
+  if (!relay?.configured && !goRelayViewState.paired) renderTelegramManagedTopics(getTelegramManagedTopicEntries(config));
+  const savedToken = tokenField.value.trim();
+  if (relay?.configured && (!savedToken || savedToken === telegramValidatedToken)) {
+    telegramTokenValidationState = "valid";
+    setTelegramTokenStatus(`Token 有效：@${relay.username}`, "valid");
+  } else if (savedToken && savedToken === config.telegramBotToken) {
+    telegramValidatedToken = savedToken;
+    telegramTokenValidationState = "valid";
+    setTelegramTokenStatus("已保留原有配置，连接 Go 中继后可导入", "valid");
+  } else if (!savedToken) {
     telegramTokenValidationState = "empty";
     setTelegramTokenStatus("");
-    syncTelegramSetupVisibility();
   }
-  if (telegramTokenValidationState === "valid" && config.telegramPendingPersonalChatId) {
-    await ensureTelegramPersonalTarget(config.telegramPendingPersonalChatId, config.telegramPendingPersonalTargetName);
-  }
+  syncTelegramSetupVisibility();
+  telegramSavedPolicy = structuredClone(collectTelegramNotificationSettings({ silent: config.telegramSilentPushEnabled }));
+  telegramRenderedRevision = relay?.notification_revision;
 }
 
 document.querySelector("#openTelegramBot").addEventListener("click", openTelegramBot);
 document.querySelector("#telegramAdminUserId").addEventListener("change", () => saveTelegramAdminUserId());
-document.querySelector("#telegramDirectTopicPickerButton").addEventListener("click", toggleTelegramDirectTopicPicker);
-document.querySelector("#telegramDirectTopicMenu").addEventListener("click", handleTelegramDirectTopicMenuClick);
 document.querySelector("#telegramBotToken").addEventListener("input", handleTelegramBotTokenInput);
 document.querySelector("#telegramMessageNotificationsEnabled").addEventListener("change", scheduleTelegramConfigSave);
 document.querySelector("#telegramPostNotificationsEnabled").addEventListener("change", scheduleTelegramConfigSave);
@@ -294,8 +294,6 @@ document.querySelector("#telegramBlockedKeywords").addEventListener("input", sch
 document.querySelectorAll("[data-telegram-board]").forEach((input) => {
   input.addEventListener("change", scheduleTelegramConfigSave);
 });
-document.querySelector("#telegramTargetType").addEventListener("change", handleTelegramTargetTypeChange);
-document.querySelector("#telegramTargetChatId").addEventListener("input", handleTelegramChannelInput);
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName !== "local") return;
   if (changes.telegramTargets) {
@@ -311,24 +309,6 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
   if (changes.telegramManagedTopics || changes.telegramSettingsTopics) {
     refreshTelegramManagedTopics();
   }
-  const chatId = changes.telegramPendingPersonalChatId?.newValue;
-  if (chatId) {
-    ensureTelegramPersonalTarget(chatId, changes.telegramPendingPersonalTargetName?.newValue);
-  }
-});
-chrome.runtime.onMessage.addListener((message) => {
-  if (message?.type === "telegram:personalChatIdDetected") {
-    applyTelegramDetectedChatId(message);
-  }
-  if (message?.type === "telegram:personalStartWatchTimeout") {
-    showToast("没有收到 /start，监听已停止；点 Start 重试", "error");
-  }
-  if (message?.type === "telegram:personalStartWatchError") {
-    showToast(`监听失败：${message.error || "Telegram 更新读取失败"}`, "error");
-  }
-  if (message?.type === "telegram:personalChatIdReplyFailed") {
-    showToast(`接收目标已添加，但机器人回复失败：${message.error || "发送失败"}`, "error");
-  }
 });
 document.querySelector("#telegramTargetList").addEventListener("click", handleTelegramTargetListClick);
 document.querySelector("#telegramTargetList").addEventListener("change", handleTelegramTargetEnabledChange);
@@ -342,7 +322,6 @@ document.querySelector("#telegramTopicSelectAll").addEventListener("click", sele
 document.querySelector("#telegramTopicDeleteSelected").addEventListener("click", deleteSelectedTelegramManagedTopics);
 document.querySelector("#telegramTopicDone").addEventListener("click", clearTelegramManagedTopicSelection);
 document.querySelector("#resetTelegramConfig").addEventListener("click", resetTelegramConfig);
-document.addEventListener("click", closeTelegramDirectTopicMenuOutside);
 document.querySelector("#toggleTelegramPause").addEventListener("click", toggleTelegramPause);
 document.querySelector("#addTelegramKeyword").addEventListener("click", addTelegramKeywordRule);
 [
@@ -367,7 +346,10 @@ function handleTelegramBotTokenInput() {
     telegramTokenValidationState = "empty";
     setTelegramTokenStatus("");
     syncTelegramSetupVisibility();
-    scheduleTelegramConfigSave({ silent: true });
+    if (goRelayViewState.status?.configured) {
+      telegramTokenValidationState = "valid";
+      setTelegramTokenStatus(`Token 有效：@${goRelayViewState.status.username}`, "valid");
+    }
     return;
   }
 
@@ -396,23 +378,16 @@ async function verifyTelegramToken(tokenValue, { persist = false } = {}) {
   syncTelegramSetupVisibility();
 
   try {
-    const response = await chrome.runtime.sendMessage({
-      type: "telegram:validateToken",
-      payload: { token }
-    });
+    const info = await requestGoRelay("checkBot", { token });
     if (requestId !== telegramTokenValidationRequestId
         || document.querySelector("#telegramBotToken").value.trim() !== token) {
       return false;
     }
-    if (!response?.ok || !response.result?.username) {
-      const error = new Error(response?.error || "Telegram 未返回机器人用户名");
-      error.invalidToken = response?.invalidToken === true;
-      throw error;
-    }
+    if (!info?.username) throw new Error("Telegram 未返回机器人用户名");
 
     telegramValidatedToken = token;
     telegramTokenValidationState = "valid";
-    setTelegramTokenStatus(`Token 有效：@${response.result.username}`, "valid");
+    setTelegramTokenStatus(`Token 有效：@${info.username}`, "valid");
     syncTelegramSetupVisibility();
 
     if (persist) {
@@ -458,36 +433,94 @@ function scheduleTelegramConfigSave({ silent = false } = {}) {
   }, 450);
 }
 
-async function saveTelegramConfig({ silent = false } = {}) {
+function collectTelegramNotificationSettings(overrides = {}) {
+  const checked = (id) => document.getElementById(id).checked;
+  const adminId = document.querySelector("#telegramAdminUserId").value.trim();
+  return {
+    private: checked("telegramMessageNotificationsEnabled"), rss: checked("telegramPostNotificationsEnabled"),
+    mention: checked("telegramMentionNotificationsEnabled"), reply: checked("telegramReplyNotificationsEnabled"),
+    follow: checked("telegramSystemFollowNotificationsEnabled"), feed: checked("telegramSystemFeedNotificationsEnabled"),
+    like: checked("telegramSystemLikeNotificationsEnabled"),
+    rules: telegramKeywordRules, blocked: parseTelegramTextList(document.querySelector("#telegramBlockedKeywords").value),
+    boards: getSelectedTelegramBoards(), interval: Number(document.querySelector("#telegramMonitorIntervalSeconds").value),
+    offline: document.querySelector("#toggleTelegramOfflineMessageSync").getAttribute("aria-checked") === "true",
+    personal: telegramTargets.some((target) => target.chatId === adminId && target.enabled),
+    ...overrides
+  };
+}
+
+async function saveGoRelayBotWhenReady() {
+  const token = document.querySelector("#telegramBotToken").value.trim();
+  const adminId = document.querySelector("#telegramAdminUserId").value.trim();
+  const status = goRelayViewState.status;
+  if (!goRelayViewState.connected || !adminId || (!token && !status?.configured)) return;
+  if (token && (telegramTokenValidationState !== "valid" || token !== telegramValidatedToken)) {
+    throw new Error("请先验证 Bot Token");
+  }
+  if (!token && status.admin_id === adminId) return;
+  const view = await requestGoRelay("saveBot", { token, adminId });
+  if (token && document.querySelector("#telegramBotToken").value.trim() === token) {
+    document.querySelector("#telegramBotToken").value = "";
+    document.querySelector("#telegramBotToken").placeholder = "已保存到 Go，留空保留";
+  }
+  goRelayViewState = view;
+  syncTelegramSetupVisibility();
+}
+
+let telegramPolicySave = Promise.resolve();
+let telegramPolicySavesPending = 0;
+let telegramPolicyGeneration = 0;
+async function saveTelegramConfig({ silent = false, overrides = {} } = {}) {
   window.clearTimeout(telegramConfigSaveTimer);
   telegramConfigSaveTimer = 0;
-  const enabled = document.querySelector("#telegramMessageNotificationsEnabled").checked;
-  const postsEnabled = document.querySelector("#telegramPostNotificationsEnabled").checked;
-  const mentionEnabled = document.querySelector("#telegramMentionNotificationsEnabled").checked;
-  const replyEnabled = document.querySelector("#telegramReplyNotificationsEnabled").checked;
-  const systemFollowEnabled = document.querySelector("#telegramSystemFollowNotificationsEnabled").checked;
-  const systemFeedEnabled = document.querySelector("#telegramSystemFeedNotificationsEnabled").checked;
-  const systemLikeEnabled = document.querySelector("#telegramSystemLikeNotificationsEnabled").checked;
-  const token = document.querySelector("#telegramBotToken").value.trim();
-  if (token && (telegramTokenValidationState !== "valid" || token !== telegramValidatedToken)) {
-    if (!silent) showToast("请先验证 Bot Token", "error");
-    return false;
-  }
+  const policy = collectTelegramNotificationSettings(overrides);
+  const targets = structuredClone(telegramTargets);
+  const storage = {
+    telegramMessageNotificationsEnabled: policy.private, telegramPostNotificationsEnabled: policy.rss,
+    telegramMentionNotificationsEnabled: policy.mention, telegramReplyNotificationsEnabled: policy.reply,
+    telegramSystemFollowNotificationsEnabled: policy.follow, telegramSystemFeedNotificationsEnabled: policy.feed,
+    telegramSystemLikeNotificationsEnabled: policy.like, telegramTargets: targets,
+    telegramKeywordRules: structuredClone(policy.rules), telegramBlockedKeywords: policy.blocked,
+    telegramBoardSlugs: policy.boards, telegramMonitorIntervalSeconds: policy.interval,
+    telegramOfflineMessageSyncEnabled: policy.offline
+  };
+  if (typeof policy.silent === "boolean") storage.telegramSilentPushEnabled = policy.silent;
+
+  const generation = telegramPolicyGeneration;
+  const persist = async () => {
+    if (generation !== telegramPolicyGeneration) throw new Error("Telegram 设置已刷新，请重试");
+    const botWasConfigured = goRelayViewState.status?.configured;
+    await saveGoRelayBotWhenReady();
+    if (goRelayViewState.paired) {
+      if (!goRelayViewState.connected) throw new Error("Go 中继未连接");
+      if (goRelayViewState.status?.configured) {
+        const status = goRelayViewState.status;
+        const policyInitialized = botWasConfigured && status.notification_revision !== 0 && status.notifications?.interval > 0;
+        const previous = policyInitialized ? telegramSavedPolicy : undefined;
+        const changes = Object.fromEntries(Object.entries(policy).filter(([key, value]) =>
+          !previous || JSON.stringify(previous[key]) !== JSON.stringify(value)));
+        const view = await saveGoRelayNotificationChanges(
+          changes, policyInitialized ? telegramRenderedRevision : status.notification_revision, policy
+        );
+        telegramRenderedRevision = view?.status?.notification_revision ?? telegramRenderedRevision;
+        telegramSavedPolicy = { ...previous, ...policy };
+        if (view) await renderGoRelay(view);
+      }
+    }
+    await chrome.storage.local.set(storage);
+  };
+  telegramPolicySavesPending += 1;
+  const operation = telegramPolicySave.then(persist).catch(async (error) => {
+    if (error.message === "notification settings changed") {
+      telegramPolicyGeneration += 1;
+      await renderGoRelay(await requestGoRelay("status"), true);
+      throw new Error("Telegram 设置已在别处修改，已刷新，请重试");
+    }
+    throw error;
+  }).finally(() => { telegramPolicySavesPending -= 1; });
+  telegramPolicySave = operation.catch(() => {});
   try {
-    await chrome.storage.local.set({
-      telegramMessageNotificationsEnabled: enabled,
-      telegramPostNotificationsEnabled: postsEnabled,
-      telegramMentionNotificationsEnabled: mentionEnabled,
-      telegramReplyNotificationsEnabled: replyEnabled,
-      telegramSystemFollowNotificationsEnabled: systemFollowEnabled,
-      telegramSystemFeedNotificationsEnabled: systemFeedEnabled,
-      telegramSystemLikeNotificationsEnabled: systemLikeEnabled,
-      telegramBotToken: token,
-      telegramTargets,
-      telegramKeywordRules,
-      telegramBlockedKeywords: parseTelegramTextList(document.querySelector("#telegramBlockedKeywords").value),
-      telegramBoardSlugs: getSelectedTelegramBoards()
-    });
+    await operation;
     if (!silent) showToast("保存成功");
     return true;
   } catch (error) {
@@ -503,11 +536,8 @@ async function saveTelegramMonitorInterval() {
     showToast("请选择有效的检查间隔", "error");
     return;
   }
-  try {
-    await chrome.storage.local.set({ telegramMonitorIntervalSeconds: intervalSeconds });
+  if (await saveTelegramConfig({ silent: true })) {
     showToast(`检查间隔已设为${intervalSeconds < 60 ? `${intervalSeconds} 秒` : `${intervalSeconds / 60} 分钟`}`);
-  } catch (error) {
-    showToast(formatToastError(error, "保存检查间隔失败"), "error");
   }
 }
 
@@ -517,8 +547,10 @@ async function sendTelegramTest(event) {
   if (!targetId || !await saveTelegramConfig({ silent: true })) return;
   button.disabled = true;
   try {
-    const response = await chrome.runtime.sendMessage({ type: "telegram:test", payload: { targetId } });
-    if (!response?.ok) throw new Error(response?.error || "发送测试通知失败");
+    const target = telegramTargets.find((item) => item.id === targetId);
+    if (!target) return;
+    if (target.chatId !== String(goRelayViewState.status?.admin_id || "")) throw new Error("请使用当前管理员的个人聊天");
+    await requestGoRelay("test");
     showToast("测试通知已发送");
   } catch (error) {
     showToast(formatToastError(error, "发送测试通知失败"), "error");
@@ -539,6 +571,9 @@ async function saveTelegramAdminUserId({ required = false } = {}) {
     return false;
   }
   try {
+    if (userId && goRelayViewState.connected && document.querySelector("#telegramBotToken").value.trim()) {
+      await saveGoRelayBotWhenReady();
+    }
     await chrome.storage.local.set({ telegramAdminUserId: userId });
     return true;
   } catch (error) {
@@ -554,67 +589,13 @@ async function openTelegramBot() {
     await chrome.storage.local.set({
       telegramPendingPersonalTargetName: document.querySelector("#telegramTargetName").value.trim() || "个人聊天"
     });
-    const response = await chrome.runtime.sendMessage({ type: "telegram:openBot" });
-    if (!response?.ok) throw new Error(response?.error || "无法打开 Telegram 机器人");
+    const target = await requestGoRelay("openBot");
+    if (!/^[A-Za-z0-9_]+$/.test(target?.username || "")) throw new Error("无法识别机器人用户名");
+    await chrome.tabs.create({ url: "https://t.me/" + target.username });
     showToast("已打开机器人，点击 Telegram 中的 Start 即可添加目标");
   } catch (error) {
     showToast(formatToastError(error, "打开 Telegram 机器人失败"), "error");
   }
-}
-
-async function addTelegramTarget() {
-  const type = "direct";
-  const channelInput = document.querySelector("#telegramTargetChatId").value.trim();
-  const channelChatId = type === "direct" ? normalizeTelegramChannelInput(channelInput) : "";
-  const selectedTopic = type === "direct" ? selectedTelegramDirectTopic : null;
-  const chatId = type === "direct" ? String(selectedTopic?.chatId || "") : channelInput;
-  const topicId = type === "direct" ? String(selectedTopic?.topicId || "") : "";
-  const name = document.querySelector("#telegramTargetName").value.trim()
-    || (type === "direct" ? selectedTopic?.topicUser || "频道 Direct" : "个人聊天");
-  if (type === "direct" && !channelChatId) {
-    showToast("请填写频道公开分享链接，例如 https://t.me/channel", "error");
-    return;
-  }
-  if (type === "direct" && !selectedTopic) {
-    showToast("读取并选择一个通知接收对话", "error");
-    return;
-  }
-  if (type === "direct" && selectedTopic.sourceChannel !== normalizeTelegramChannelInput(channelChatId)) {
-    showToast("频道链接已更改，请重新读取接收对话", "error");
-    return;
-  }
-  if (telegramTargets.some((target) => target.type === "direct"
-    && String(target.chatId) === chatId && String(target.topicId) === topicId)) {
-    showToast("这个接收对话已经添加", "error");
-    return;
-  }
-  if (telegramTargets.length >= 10) {
-    showToast("最多添加 10 个推送目标", "error");
-    return;
-  }
-  telegramTargets.push({
-    id: crypto.randomUUID(),
-    name,
-    type,
-    chatId,
-    topicId: type === "direct" ? topicId : "",
-    channelChatId: type === "direct" ? channelChatId : "",
-    enabled: true
-  });
-  document.querySelector("#telegramTargetName").value = "NodeSeeker 通知";
-  const remainingTopics = telegramDirectTopics.filter((topic) => !telegramTargets.some((target) => target.type === "direct"
-    && String(target.chatId) === String(topic.chatId) && String(target.topicId) === String(topic.topicId)));
-  telegramDirectTopics = remainingTopics;
-  selectedTelegramDirectTopic = null;
-  renderTelegramDirectTopicMenu();
-  document.querySelector("#telegramDirectTopicPickerLabel").textContent = remainingTopics.length > 0
-    ? `选择另一个会话（${remainingTopics.length}）`
-    : telegramDirectNextOffset != null ? "继续读取下一批接收对话" : "读取可用接收对话";
-  document.querySelector("#telegramDirectTopicMenu").hidden = true;
-  document.querySelector("#telegramDirectTopicPickerButton").setAttribute("aria-expanded", "false");
-  renderTelegramTargets();
-  syncTelegramTargetFields();
-  if (await saveTelegramConfig({ silent: true })) showToast("接收目标已添加");
 }
 
 async function handleTelegramTargetListClick(event) {
@@ -657,9 +638,7 @@ function renderTelegramTargets() {
     item.className = "telegram-target-item";
     item.classList.toggle("is-disabled", target.enabled === false);
     const label = document.createElement("span");
-    label.textContent = target.type === "direct"
-      ? `${target.name} · 频道 Direct`
-      : `${target.name} · 个人聊天`;
+    label.textContent = `${target.name} · 个人聊天`;
     const controls = document.createElement("div");
     controls.className = "telegram-target-controls";
     const toggleLabel = document.createElement("label");
@@ -695,17 +674,10 @@ function renderTelegramTargets() {
   syncTelegramSetupVisibility();
 }
 
-function syncTelegramTargetFields() {
-  const isDirect = document.querySelector("#telegramTargetType").value === "direct";
-  document.querySelector("#telegramDirectFields").hidden = !isDirect;
-  document.querySelector("#openTelegramBot").hidden = isDirect;
-}
-
 function syncTelegramSetupVisibility() {
   const token = document.querySelector("#telegramBotToken").value.trim();
-  const hasValidToken = telegramTokenValidationState === "valid"
-    && Boolean(token)
-    && token === telegramValidatedToken;
+  const hasValidToken = goRelayViewState.status?.configured
+    || (telegramTokenValidationState === "valid" && Boolean(token) && token === telegramValidatedToken);
   document.querySelector("#telegramProtectedSettings").hidden = !hasValidToken;
   document.querySelector("#telegramTargetDependentSettings").hidden = !hasValidToken
     || !telegramTargets.some((target) => String(target?.chatId || "").trim());
@@ -718,61 +690,6 @@ function setTelegramTokenStatus(message, state = "") {
   status.hidden = !message;
 }
 
-function normalizeTelegramChannelInput(value) {
-  const input = String(value || "").trim();
-  if (/^-100\d+$/.test(input)) return input;
-
-  const usernameMatch = input.match(/^@?([a-z][a-z0-9_]{4,31})$/i);
-  if (usernameMatch) return usernameMatch[1].toLocaleLowerCase();
-
-  let url;
-  try {
-    const normalizedUrl = /^(?:https?:\/\/)/i.test(input) ? input : `https://${input}`;
-    url = new URL(normalizedUrl);
-  } catch (_error) {
-    return "";
-  }
-  if (!["t.me", "www.t.me", "telegram.me", "www.telegram.me"].includes(url.hostname.toLocaleLowerCase())) {
-    return "";
-  }
-
-  let segments = url.pathname.split("/").filter(Boolean);
-  if (segments[0]?.toLocaleLowerCase() === "s") segments = segments.slice(1);
-  if (segments[0]?.toLocaleLowerCase() === "c" && /^\d+$/.test(segments[1] || "")) {
-    return `-100${segments[1]}`;
-  }
-  const channelUsername = segments[0] || "";
-  const sharedUsernameMatch = channelUsername.match(/^([a-z][a-z0-9_]{4,31})$/i);
-  return sharedUsernameMatch ? sharedUsernameMatch[1].toLocaleLowerCase() : "";
-}
-
-function handleTelegramTargetTypeChange() {
-  const isDirect = document.querySelector("#telegramTargetType").value === "direct";
-  telegramDirectTopics = [];
-  telegramDirectNextOffset = null;
-  selectedTelegramDirectTopic = null;
-  renderTelegramDirectTopicMenu();
-  document.querySelector("#telegramDirectTopicMenu").hidden = true;
-  document.querySelector("#telegramDirectTopicPickerButton").setAttribute("aria-expanded", "false");
-  document.querySelector("#telegramDirectTopicPickerLabel").textContent = "读取可用接收对话";
-  if (isDirect && !document.querySelector("#telegramTargetChatId").value.trim()) {
-    const savedTarget = telegramTargets.find((target) => target.type === "direct" && target.channelChatId);
-    if (savedTarget) document.querySelector("#telegramTargetChatId").value = savedTarget.channelChatId;
-  }
-  syncTelegramTargetFields();
-}
-
-function handleTelegramChannelInput() {
-  if (document.querySelector("#telegramTargetType").value !== "direct") return;
-  telegramDirectTopics = [];
-  telegramDirectNextOffset = null;
-  selectedTelegramDirectTopic = null;
-  renderTelegramDirectTopicMenu();
-  document.querySelector("#telegramDirectTopicMenu").hidden = true;
-  document.querySelector("#telegramDirectTopicPickerButton").setAttribute("aria-expanded", "false");
-  document.querySelector("#telegramDirectTopicPickerLabel").textContent = "读取可用接收对话";
-}
-
 async function ensureTelegramPersonalTarget(value, targetName = "个人聊天", notify = false) {
   const chatId = String(value || "").trim();
   if (!chatId) return;
@@ -780,18 +697,12 @@ async function ensureTelegramPersonalTarget(value, targetName = "个人聊天", 
   if (chatId !== String(stored.telegramAdminUserId).trim()) return;
   telegramTargets = normalizeTelegramTargets(stored.telegramTargets);
   let added = false;
-  if (!telegramTargets.some((target) => target.type === "personal" && target.chatId === chatId)) {
-    if (telegramTargets.length >= 10) {
-      if (notify) showToast("推送目标已满，无法添加这个聊天", "error");
-      return;
-    }
+  if (!telegramTargets.some((target) => target.chatId === chatId)) {
     telegramTargets.push({
       id: crypto.randomUUID(),
       name: String(targetName || "个人聊天").trim().slice(0, 40) || "个人聊天",
       type: "personal",
       chatId,
-      topicId: "",
-      channelChatId: "",
       enabled: true
     });
     added = true;
@@ -800,143 +711,6 @@ async function ensureTelegramPersonalTarget(value, targetName = "个人聊天", 
   await chrome.storage.local.remove(["telegramPendingPersonalChatId", "telegramPendingPersonalTargetName"]);
   renderTelegramTargets();
   if (notify) showToast(added ? "已收到 /start，接收目标已添加" : "这个聊天已在推送目标中");
-}
-
-async function applyTelegramDetectedChatId(message) {
-  await restoreTelegramConfig();
-  if (message?.targetAdded === false) {
-    if (message.alreadyExists) {
-      showToast("这个聊天已在推送目标中");
-      return;
-    }
-    showToast(message.error || "已收到 /start，但无法添加接收目标", "error");
-    return;
-  }
-  showToast("已收到 /start，接收目标已添加");
-}
-
-async function toggleTelegramDirectTopicPicker() {
-  const menu = document.querySelector("#telegramDirectTopicMenu");
-  if (!menu.hidden) {
-    menu.hidden = true;
-    document.querySelector("#telegramDirectTopicPickerButton").setAttribute("aria-expanded", "false");
-    return;
-  }
-  if (telegramDirectTopics.length > 0 || telegramDirectNextOffset != null) {
-    menu.hidden = false;
-    document.querySelector("#telegramDirectTopicPickerButton").setAttribute("aria-expanded", "true");
-    return;
-  }
-  await loadTelegramDirectTopics();
-}
-
-async function loadTelegramDirectTopics({ nextPage = false } = {}) {
-  const button = document.querySelector("#telegramDirectTopicPickerButton");
-  const channelInput = document.querySelector("#telegramTargetChatId").value.trim();
-  const channelChatId = normalizeTelegramChannelInput(channelInput);
-  if (!channelChatId) {
-    showToast("先填写频道公开分享链接，例如 https://t.me/channel", "error");
-    return;
-  }
-  if (!nextPage) {
-    telegramDirectTopics = [];
-    telegramDirectNextOffset = null;
-  }
-  button.disabled = true;
-  document.querySelector("#telegramDirectTopicPickerLabel").textContent = "正在读取会话…";
-  document.querySelector("#telegramDirectTopicMenu").hidden = true;
-  button.setAttribute("aria-expanded", "false");
-  try {
-    const response = await chrome.runtime.sendMessage({
-      type: "telegram:detectDirectTopicId",
-      payload: {
-        chatId: channelChatId,
-        offset: nextPage ? telegramDirectNextOffset : null
-      }
-    });
-    if (!response?.ok) throw new Error(response?.error || "读取 Direct 会话失败");
-    const newTopics = (Array.isArray(response.result?.topics) ? response.result.topics : [])
-      .map((topic) => ({ ...topic, sourceChannel: normalizeTelegramChannelInput(channelChatId) }));
-    const existingKeys = new Set(telegramDirectTopics.map((topic) => `${topic.chatId}:${topic.topicId}`));
-    const uniqueNewTopics = newTopics.filter((topic) => !existingKeys.has(`${topic.chatId}:${topic.topicId}`));
-    telegramDirectTopics = [...uniqueNewTopics, ...telegramDirectTopics];
-    telegramDirectNextOffset = response.result?.nextOffset ?? null;
-    if (telegramDirectTopics.length === 0 && telegramDirectNextOffset == null) {
-      throw new Error(response.result?.message || "没有找到接收对话。请使用频道创建者以外的 Telegram 账号打开频道分享链接，向频道 Direct 发一条消息后重新读取。");
-    }
-    selectedTelegramDirectTopic = null;
-    renderTelegramDirectTopicMenu();
-    document.querySelector("#telegramDirectTopicPickerLabel").textContent = telegramDirectTopics.length > 0
-      ? "选择通知接收对话"
-      : "没有找到接收对话";
-    document.querySelector("#telegramDirectTopicMenu").hidden = false;
-    button.setAttribute("aria-expanded", "true");
-    if (telegramDirectTopics.length === 0) showToast(response.result?.message || "没有找到接收对话");
-  } catch (error) {
-    if (!nextPage) {
-      telegramDirectTopics = [];
-      telegramDirectNextOffset = null;
-      selectedTelegramDirectTopic = null;
-    }
-    renderTelegramDirectTopicMenu();
-    const canContinue = telegramDirectTopics.length > 0 || telegramDirectNextOffset != null;
-    document.querySelector("#telegramDirectTopicMenu").hidden = !canContinue;
-    button.setAttribute("aria-expanded", String(canContinue));
-    document.querySelector("#telegramDirectTopicPickerLabel").textContent = telegramDirectTopics.length > 0
-      ? "选择通知接收对话"
-      : "选择通知接收对话";
-    showToast(formatToastError(error, "请检查频道分享链接，并确认频道创建者以外的 Telegram 账号已向频道 Direct 发过消息"), "error");
-  } finally {
-    button.disabled = false;
-  }
-}
-
-function renderTelegramDirectTopicMenu() {
-  const menu = document.querySelector("#telegramDirectTopicMenu");
-  menu.replaceChildren();
-  if (telegramDirectTopics.length > 0 || telegramDirectNextOffset != null) {
-    const refresh = document.createElement("button");
-    refresh.type = "button";
-    refresh.className = "telegram-direct-topic-refresh";
-    refresh.dataset.nextTelegramDirectTopics = "true";
-    refresh.textContent = "读取下一批（最多 100 条更新）";
-    menu.appendChild(refresh);
-  }
-  telegramDirectTopics.forEach((topic) => {
-    const option = document.createElement("button");
-    option.type = "button";
-    option.className = "telegram-direct-topic-option";
-    option.setAttribute("role", "option");
-    option.dataset.directTopicKey = `${topic.chatId}:${topic.topicId}`;
-    option.textContent = topic.topicUser
-      || (topic.topicUsername ? `@${topic.topicUsername}` : "Direct 会话");
-    menu.appendChild(option);
-  });
-}
-
-async function handleTelegramDirectTopicMenuClick(event) {
-  if (event.target.closest("[data-next-telegram-direct-topics]")) {
-    loadTelegramDirectTopics({ nextPage: true });
-    return;
-  }
-  const option = event.target.closest("[data-direct-topic-key]");
-  if (!option) return;
-  selectedTelegramDirectTopic = telegramDirectTopics.find((topic) =>
-    `${topic.chatId}:${topic.topicId}` === option.dataset.directTopicKey) || null;
-  if (!selectedTelegramDirectTopic) return;
-  document.querySelector("#telegramDirectTopicPickerLabel").textContent =
-    selectedTelegramDirectTopic.topicUser
-      || (selectedTelegramDirectTopic.topicUsername ? `@${selectedTelegramDirectTopic.topicUsername}` : "Direct 会话");
-  document.querySelector("#telegramDirectTopicMenu").hidden = true;
-  document.querySelector("#telegramDirectTopicPickerButton").setAttribute("aria-expanded", "false");
-  await addTelegramTarget();
-}
-
-function closeTelegramDirectTopicMenuOutside(event) {
-  const picker = document.querySelector("#telegramDirectTopicPickerField");
-  if (picker.contains(event.target)) return;
-  document.querySelector("#telegramDirectTopicMenu").hidden = true;
-  document.querySelector("#telegramDirectTopicPickerButton").setAttribute("aria-expanded", "false");
 }
 
 function parseTelegramKeywordRules(value) {
@@ -1270,12 +1044,7 @@ function handleTelegramKeywordRuleClick(event) {
 }
 
 async function persistTelegramKeywordRules() {
-  try {
-    await chrome.storage.local.set({ telegramKeywordRules });
-    showToast("保存成功");
-  } catch (error) {
-    showToast(formatToastError(error, "保存关键词规则失败"), "error");
-  }
+  await saveTelegramConfig();
 }
 
 function getSelectedTelegramBoards() {
@@ -1288,33 +1057,35 @@ function parseTelegramTextList(value) {
 }
 
 function normalizeTelegramTargets(value) {
-  if (!Array.isArray(value)) return [];
-  return value.filter((target) => target && typeof target === "object" && target.chatId)
-    .slice(0, 10)
+  return retainTelegramPersonalTargets(value)
     .map((target) => ({
       id: String(target.id || crypto.randomUUID()),
       name: String(target.name || "Telegram 目标").slice(0, 40),
-      type: target.type === "direct" ? "direct" : "personal",
+      type: "personal",
       chatId: String(target.chatId).trim(),
-      topicId: String(target.topicId || "").trim(),
-      channelChatId: String(target.channelChatId || "").trim(),
       enabled: target.enabled !== false
     }));
 }
 
 async function toggleTelegramPause() {
-  const state = await chrome.storage.local.get({ telegramMonitorPaused: false });
-  await chrome.storage.local.set({ telegramMonitorPaused: !state.telegramMonitorPaused });
-  await restoreTelegramConfig();
-  showToast("保存成功");
+  try {
+    if (!goRelayViewState.active && !await saveTelegramConfig({ silent: true })) return;
+    const action = goRelayViewState.active ? "pause" : "enable";
+    const view = await requestGoRelay(action);
+    await renderGoRelay(view);
+    await chrome.storage.local.set({ telegramMonitorPaused: !view.active });
+    showToast("保存成功");
+  } catch (error) {
+    showToast(formatToastError(error, "切换监控状态失败"), "error");
+  }
 }
 
 async function toggleTelegramOfflineMessageSync() {
-  const state = await chrome.storage.local.get({ telegramOfflineMessageSyncEnabled: true });
-  const enabled = state.telegramOfflineMessageSyncEnabled === false;
-  await chrome.storage.local.set({ telegramOfflineMessageSyncEnabled: enabled });
-  renderTelegramOfflineMessageSync({ telegramOfflineMessageSyncEnabled: enabled });
-  showToast("保存成功");
+  const enabled = document.querySelector("#toggleTelegramOfflineMessageSync").getAttribute("aria-checked") !== "true";
+  if (await saveTelegramConfig({ silent: true, overrides: { offline: enabled } })) {
+    renderTelegramOfflineMessageSync({ telegramOfflineMessageSyncEnabled: enabled });
+    showToast("保存成功");
+  }
 }
 
 function renderTelegramOfflineMessageSync(config) {
@@ -1325,16 +1096,16 @@ function renderTelegramOfflineMessageSync(config) {
   button.setAttribute("aria-checked", String(enabled));
   button.setAttribute("aria-label", `离线消息：${enabled ? "已开启" : "已关闭"}`);
   button.title = enabled
-    ? "浏览器重新启动后补发离线期间的 NodeSeek 消息和通知"
-    : "浏览器重新启动后跳过离线期间的 NodeSeek 消息和通知";
+    ? "浏览器重新启动或恢复监控后补发这段时间的 NodeSeek 消息和通知"
+    : "浏览器重新启动或恢复监控后跳过这段时间的 NodeSeek 消息和通知";
 }
 
 async function toggleTelegramSilentPush() {
-  const state = await chrome.storage.local.get({ telegramSilentPushEnabled: false });
-  const enabled = state.telegramSilentPushEnabled !== true;
-  await chrome.storage.local.set({ telegramSilentPushEnabled: enabled });
-  renderTelegramSilentPush({ telegramSilentPushEnabled: enabled });
-  showToast("保存成功");
+  const enabled = document.querySelector("#toggleTelegramSilentPush").getAttribute("aria-checked") !== "true";
+  if (await saveTelegramConfig({ silent: true, overrides: { silent: enabled } })) {
+    renderTelegramSilentPush({ telegramSilentPushEnabled: enabled });
+    showToast("保存成功");
+  }
 }
 
 function renderTelegramSilentPush(config) {
@@ -1490,9 +1261,26 @@ function getTelegramManagedTopicEntries(storage) {
   ];
 }
 
+async function readTelegramManagedTopics() {
+  const view = goRelayViewState;
+  if (view.connected && view.status?.configured) return requestGoRelay("topics");
+  return readStoredTelegramManagedTopics(view);
+}
+
+async function readStoredTelegramManagedTopics(view) {
+  const stored = await chrome.storage.local.get({
+    telegramManagedTopics: [], telegramSettingsTopics: [], relayTelegramTopicList: null
+  });
+  if (!view.paired) return getTelegramManagedTopicEntries(stored);
+  return stored.relayTelegramTopicList?.endpoint === view.endpoint ? stored.relayTelegramTopicList.topics : [];
+}
+
 async function refreshTelegramManagedTopics() {
-  const stored = await chrome.storage.local.get({ telegramManagedTopics: [], telegramSettingsTopics: [] });
-  renderTelegramManagedTopics(getTelegramManagedTopicEntries(stored));
+  try {
+    renderTelegramManagedTopics(await readTelegramManagedTopics());
+  } catch (_error) {
+    renderTelegramManagedTopics(await readStoredTelegramManagedTopics(goRelayViewState));
+  }
 }
 
 function updateTelegramManagedTopicActions() {
@@ -1508,8 +1296,7 @@ function handleTelegramManagedTopicSelectionChange(event) {
 }
 
 async function selectAllTelegramManagedTopics() {
-  const stored = await chrome.storage.local.get({ telegramManagedTopics: [], telegramSettingsTopics: [] });
-  const topics = getTelegramManagedTopicEntries(stored);
+  const topics = await readTelegramManagedTopics();
   selectedTelegramManagedTopicIds = new Set(topics.map((topic) => String(topic.id)));
   renderTelegramManagedTopics(topics);
 }
@@ -1524,24 +1311,14 @@ async function deleteSelectedTelegramManagedTopics() {
   if (topicIds.length === 0) return;
   const confirmed = window.confirm(`确定删除选中的 ${topicIds.length} 个 Telegram Topic？Topic 中的消息也会一并删除。`);
   if (!confirmed) return;
-  const response = await chrome.runtime.sendMessage({
-    type: "telegram:deleteManagedTopics",
-    payload: { topicIds }
-  });
-  if (!response?.ok) {
-    showToast(response?.error || "删除 Telegram Topic 失败", "error");
-    return;
-  }
-  const result = response.result || { deleted: 0, failed: [] };
-  const stored = await chrome.storage.local.get({ telegramManagedTopics: [], telegramSettingsTopics: [] });
-  selectedTelegramManagedTopicIds = new Set((result.failed || []).map((topic) => String(topic.id)));
-  renderTelegramManagedTopics(getTelegramManagedTopicEntries(stored));
-  if (result.failed?.length) {
-    showToast(`已删除 ${result.deleted || 0} 个，${result.failed.length} 个失败：${result.failed.map((topic) => `${topic.name}（${topic.error || "未知错误"}）`).join("、")}`, "error");
-  } else {
-    selectedTelegramManagedTopicIds.clear();
-    renderTelegramManagedTopics(getTelegramManagedTopicEntries(stored));
-    showToast(`已删除 ${result.deleted || 0} 个 Topic`);
+  try {
+    if (topicIds.some((id) => !/^[1-9]\d*$/.test(id))) throw new Error("请先导入旧话题，再通过 Go 删除");
+    const result = await requestGoRelay("deleteTopics", topicIds.map(Number));
+    selectedTelegramManagedTopicIds = new Set((result.failed || []).map((item) => String(item.id)));
+    renderTelegramManagedTopics(await readTelegramManagedTopics());
+    showToast(result.failed?.length ? `已删除 ${result.deleted} 个，${result.failed.length} 个失败` : `已删除 ${result.deleted} 个 Topic`, result.failed?.length ? "error" : undefined);
+  } catch (error) {
+    showToast(formatToastError(error, "删除 Telegram Topic 失败"), "error");
   }
 }
 
@@ -1566,15 +1343,20 @@ async function resetTelegramConfig() {
     "telegramPersonalStartRepliedUpdateId", "telegramPendingPersonalStartUpdateId"
   ];
   try {
-    await chrome.runtime.sendMessage({ type: "telegram:stopPersonalStartWatch" }).catch(() => {});
+    if (goRelayViewState.status?.configured) {
+      if (goRelayViewState.active) await renderGoRelay(await requestGoRelay("pause"));
+      const defaults = {
+        private: true, rss: true, mention: false, reply: false, follow: false, feed: true, like: true,
+        rules: [], blocked: [], boards: [], interval: 30, offline: true, silent: false, personal: false
+      };
+      await renderGoRelay(await saveGoRelayNotificationChanges(defaults, telegramRenderedRevision, defaults));
+    }
     await chrome.storage.local.remove(telegramKeys);
     selectedTelegramHistoryKeys.clear();
     selectedTelegramManagedTopicIds.clear();
     document.querySelector("#telegramBotToken").value = "";
-    document.querySelector("#telegramAdminUserId").value = "";
+    document.querySelector("#telegramAdminUserId").value = goRelayViewState.status?.admin_id || "";
     document.querySelector("#telegramTargetName").value = "NodeSeeker 通知";
-    document.querySelector("#telegramTargetChatId").value = "";
-    document.querySelector("#telegramTargetType").value = "personal";
     document.querySelector("#telegramMessageNotificationsEnabled").checked = true;
     document.querySelector("#telegramPostNotificationsEnabled").checked = true;
     document.querySelector("#telegramMentionNotificationsEnabled").checked = false;
@@ -1594,9 +1376,8 @@ async function resetTelegramConfig() {
     renderTelegramTargets();
     renderTelegramHistory([]);
     renderTelegramManagedTopics([]);
-    syncTelegramTargetFields();
     syncTelegramSetupVisibility();
-    renderTelegramMonitorStatus({ telegramMonitorPaused: false });
+    renderTelegramMonitorStatus({ telegramMonitorPaused: Boolean(goRelayViewState.status?.configured) });
     showToast("Telegram 配置已恢复默认");
   } catch (error) {
     showToast(formatToastError(error, "恢复 Telegram 默认配置失败"), "error");

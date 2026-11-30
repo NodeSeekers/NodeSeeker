@@ -314,7 +314,7 @@ form {
 
 .telegram-target-form {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr) auto;
   gap: 10px;
   align-items: end;
 }
@@ -349,81 +349,6 @@ form {
 .telegram-target-help {
   grid-column: 1 / -1;
   margin: 0;
-}
-
-.telegram-direct-instructions {
-  padding: 10px 12px;
-  border: 1px solid var(--options-accent-border);
-  border-radius: 6px;
-  background: var(--options-accent-soft);
-  color: var(--options-label);
-}
-
-.telegram-direct-instructions ol {
-  display: grid;
-  gap: 4px;
-  margin: 0;
-  padding-left: 1.25rem;
-}
-
-.telegram-direct-picker-field {
-  position: relative;
-  display: grid;
-  gap: 6px;
-  min-width: 0;
-  color: var(--options-label);
-  font-weight: 600;
-}
-
-.telegram-direct-picker-field > button {
-  width: 100%;
-  justify-content: space-between;
-  min-height: 39px;
-  text-align: left;
-}
-
-.telegram-direct-topic-menu {
-  position: absolute;
-  z-index: 20;
-  top: calc(100% + 4px);
-  right: 0;
-  left: 0;
-  display: grid;
-  max-height: 240px;
-  overflow: auto;
-  border: 1px solid var(--options-border-strong);
-  border-radius: 6px;
-  background: var(--options-surface);
-  box-shadow: 0 8px 24px var(--options-dialog-shadow);
-}
-
-.telegram-direct-topic-menu[hidden],
-#telegramDirectTopicPickerField[hidden],
-#telegramPersonalTargetHelp[hidden],
-#telegramDirectTargetHelp[hidden],
-#telegramPersonalBotStart[hidden] {
-  display: none;
-}
-
-.telegram-direct-topic-menu button {
-  width: 100%;
-  justify-content: flex-start;
-  border: 0;
-  border-radius: 0;
-  text-align: left;
-}
-
-.telegram-direct-topic-menu button + button {
-  border-top: 1px solid var(--options-border-soft);
-}
-
-.telegram-direct-topic-menu .telegram-direct-topic-refresh {
-  color: var(--options-muted);
-  font-size: 12px;
-}
-
-.telegram-direct-topic-menu .telegram-direct-topic-option:hover {
-  background: var(--options-accent-soft);
 }
 
 .telegram-target-list {
@@ -747,6 +672,52 @@ form {
   margin: -4px 0 0;
 }
 
+.relay-connection {
+  margin-bottom: 16px;
+}
+
+#goRelayConnectionState[data-state="connected"] {
+  color: var(--options-accent-link);
+}
+
+#goRelayConnectionState[data-state="pending"] {
+  color: #865800;
+}
+
+#goRelayConnectionState[data-state="error"] {
+  color: var(--options-danger);
+}
+
+@media (prefers-color-scheme: dark) {
+  #goRelayConnectionState[data-state="pending"] {
+    color: #e3b341;
+  }
+
+  #goRelayConnectionState[data-state="error"] {
+    color: #ff7b72;
+  }
+}
+
+.relay-connection-fields {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.relay-connection-fields label:first-child {
+  flex: 1 1 250px;
+}
+
+.relay-connection-fields [hidden] {
+  display: none;
+}
+
+#goRelayError {
+  color: var(--options-danger);
+}
+
 .telegram-panel-heading {
   margin-bottom: 18px;
 }
@@ -788,9 +759,7 @@ form {
 }
 
 #telegramProtectedSettings[hidden],
-#telegramTargetDependentSettings[hidden],
-#telegramDirectFields[hidden],
-#openTelegramBot[hidden] {
+#telegramTargetDependentSettings[hidden] {
   display: none;
 }
 
@@ -962,28 +931,12 @@ form {
   min-width: 130px;
 }
 
-.telegram-target-form {
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
-}
-
-.telegram-target-form > input,
-.telegram-target-form > select {
+.telegram-target-form > input {
   min-width: 0;
 }
 
 .telegram-target-settings > .telegram-target-list {
   margin: 0;
-}
-
-.telegram-direct-fields {
-  grid-column: 1 / -1;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 10px;
-}
-
-.telegram-direct-picker-field {
-  display: block;
 }
 
 .telegram-target-controls {
@@ -1124,10 +1077,6 @@ form {
   }
 
   .telegram-target-form {
-    grid-template-columns: 1fr;
-  }
-
-  .telegram-direct-fields {
     grid-template-columns: 1fr;
   }
 

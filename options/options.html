@@ -341,7 +341,7 @@
               </span>
             </label>
             <p class="config-description">
-              从 <a href="https://nodeimage.com" target="_blank" rel="noopener noreferrer">NodeImage</a> 获取 API 密钥粘贴在此处，密钥只保存在本地，不会共享给任何第三方。<br>
+              从 <a href="https://nodeimage.com" target="_blank" rel="noopener noreferrer">NodeImage</a> 获取 API 密钥粘贴在此处。配对后，Go 中继加密保存密钥并负责上传，失败时使用浏览器登录状态上传。<br>
               配置图床后可拖拽图片到编辑框内，或直接粘贴图片。
             </p>
           </section>
@@ -444,21 +444,8 @@
                 </label>
                 <p id="telegramAdminUserIdHelp" class="config-description">填写 Telegram 数字用户 ID。机器人管理菜单仅供此账号使用。</p>
                 <div class="telegram-target-form">
-                  <select id="telegramTargetType" aria-label="目标类型">
-                    <option value="personal">个人</option>
-                    <option value="direct">频道 Direct</option>
-                  </select>
                   <input id="telegramTargetName" type="text" maxlength="40" value="NodeSeeker 通知" placeholder="通知主题（选填）" aria-label="通知主题">
                   <button id="openTelegramBot" type="button">Start</button>
-                  <div id="telegramDirectFields" class="telegram-direct-fields" hidden>
-                    <input id="telegramTargetChatId" type="text" autocomplete="off" spellcheck="false" placeholder="频道分享链接（https://t.me/...）" aria-label="频道分享链接">
-                    <div id="telegramDirectTopicPickerField" class="telegram-direct-picker-field">
-                      <button id="telegramDirectTopicPickerButton" type="button" aria-haspopup="listbox" aria-expanded="false">
-                        <span id="telegramDirectTopicPickerLabel">选择通知接收对话</span><span aria-hidden="true">⌄</span>
-                      </button>
-                      <div id="telegramDirectTopicMenu" class="telegram-direct-topic-menu" role="listbox" aria-label="通知接收对话" hidden></div>
-                    </div>
-                  </div>
                 </div>
                 <ul id="telegramTargetList" class="telegram-target-list" aria-label="Telegram 推送目标"></ul>
               </fieldset>
@@ -547,10 +534,6 @@
                   </div>
                 </fieldset>
 
-                <details class="config-description">
-                  <summary>通知检查记录</summary>
-                  <p id="telegramActivityDiagnostics">暂无检查记录</p>
-                </details>
 
                 <fieldset class="telegram-keyword-section telegram-keyword-settings">
                 <legend id="telegramKeywordTitle">步骤3.关键词监控</legend>
@@ -700,6 +683,17 @@
           <div class="panel-heading telegram-panel-heading">
             <div><h2 id="telegramMessageTitle">Telegram 通知</h2><p>接收 NodeSeek 私信、回复、提及和关键词新帖提醒。</p></div>
           </div>
+          <details id="goRelayConnection" class="config-description relay-connection">
+            <summary>Go 中继 · <span id="goRelayConnectionState" role="status" data-state="pending">未配对</span></summary>
+            <div class="relay-connection-fields">
+              <label><span>WSS 地址</span><input id="goRelayEndpoint" type="url" placeholder="wss://hk.6818158.xyz:8443/relay/…" autocomplete="off" spellcheck="false"></label>
+              <label id="goRelayPairFields"><span>配对码</span><input id="goRelayPairCode" type="password" autocomplete="off" spellcheck="false"></label>
+              <button id="goRelayPair" type="button">连接</button>
+              <button id="goRelayImport" type="button" hidden>导入旧话题</button>
+              <button id="goRelayUnpair" type="button" hidden>解除配对</button>
+            </div>
+            <p id="goRelayError" class="config-description" role="alert" hidden></p>
+          </details>
         </section>
 
         <section id="quick-phrase-panel" class="options-panel" hidden>
@@ -994,5 +988,6 @@
     <script src="visit-history.js"></script>
     <script src="data-management.js"></script>
     <script src="options.js"></script>
+    <script src="go-relay.js"></script>
   </body>
 </html>

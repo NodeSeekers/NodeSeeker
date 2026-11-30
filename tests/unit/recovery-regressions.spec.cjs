@@ -12,8 +12,6 @@ function createRecoverySandbox() {
   const tables = Object.fromEntries(names.map((name) => [name, new Map()]));
   const local = { old: true };
   const sandbox = vm.createContext({
-    BACKUP_DATABASE_STORE_NAMES: names,
-    BACKUP_OMITTED_LOCAL_KEYS: [],
     STORE_PROFILES: names[0],
     STORE_PROFILE_SNAPSHOTS: names[1],
     STORE_PROFILE_TEXT_BLOBS: names[2],
@@ -46,7 +44,10 @@ function createRecoverySandbox() {
     scheduleTelegramMonitorAlarm() {},
     scheduleAutoAttendanceAlarm() {}
   });
+  load(sandbox, "src/backup-schema.js");
   load(sandbox, "src/background/database-sync.js");
+  load(sandbox, "src/background/go-relay.js");
+  load(sandbox, "src/background/telegram-inbox-policy.js");
   return { sandbox, tables, local, names };
 }
 
@@ -84,6 +85,29 @@ test("startup completes the settings half of an interrupted database restore", a
   await vm.runInContext("recoverInterruptedFullBackup()", sandbox);
   expect(local).toEqual({ telegramMonitorPaused: false, userStatsEnabled: true, nshPreloadedConfigImported: true });
   expect(tables.meta.has(key)).toBe(false);
+});
+
+
+test("full restore keeps the current relay pairing and never imports another device credential", async () => {
+  const { sandbox, local, names } = createRecoverySandbox();
+  local.goRelay = { endpoint: "wss://test.invalid/relay/fixture", token: "current-device" };
+  local.goRelayCursor = { peers: { 31: "90" } };
+  local.goRelayReceipts = { sample: { state: "sent" } };
+  local.telegramMentionReplyCursors = { at: { commentId: "32" } };
+  sandbox.backup = {
+    configuration: { telegramMonitorPaused: false },
+    localState: {
+      goRelay: { token: "another-device" },
+      goRelayReceipts: { sample: { state: "attempting" } },
+      telegramMentionReplyCursors: { at: { commentId: "15" } }
+    },
+    database: { schema: "nodeseek-helper-data", stores: Object.fromEntries(names.map((name) => [name, []])) }
+  };
+  await vm.runInContext("restoreFullBackup(backup)", sandbox);
+  expect(local.goRelay.token).toBe("current-device");
+  expect(local.goRelayCursor.peers).toEqual({ 31: "90" });
+  expect(local.goRelayReceipts.sample.state).toBe("sent");
+  expect(local.telegramMentionReplyCursors.at).toEqual({ commentId: "32" });
 });
 
 test("a late page response cannot append after waterfall is disabled", async () => {
