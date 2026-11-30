@@ -7,6 +7,7 @@ let goRelayError = "";
 let goRelaySyncWork;
 let goRelayNextSyncAt = 0;
 let goRelayNextPrivateAt = 0;
+let goRelayReviewWork;
 let goRelayNextRssAt = 0;
 let goRelaySendWork = Promise.resolve();
 let goRelayUploadWork = Promise.resolve();
@@ -146,6 +147,10 @@ function goRelayErrorMessage(reason) {
     "this data directory is bound to the configured bot and administrator": "Go 已绑定当前 Bot 和管理员，支持更新同一个 Bot 的 Token",
     "set the relay public HTTPS URL first": "请先为 Go 服务设置 Telegram 可访问的 HTTPS 地址",
     "configure Telegram first": "请先保存 Telegram 设置",
+    "Telegram delivery review changed": "这条投递的状态已更新，请刷新后再处理",
+    "could not query Telegram delivery review": "无法读取待核对的投递",
+    "invalid or unbound Telegram delivery review": "请先连接当前 NodeSeek 账号",
+    "resume Telegram before resolving a delivery": "请先开启私信监控",
     "this bot already has a Webhook at another address": "这个 Bot 已绑定其他 Webhook",
     "pending or unconfirmed NodeSeek deliveries prevent unpairing": "请先处理待发或待核对的 NodeSeek 私信",
     "Telegram did not register the Webhook": "Telegram 没有接受 Webhook 注册，请检查公网 HTTPS 地址和证书"
@@ -361,6 +366,16 @@ async function changeGoRelay(message) {
   const connection = await ensureGoRelayConnection();
   if (!connection?.authenticated) throw new Error("请先连接 Go 服务");
   switch (message.type) {
+    case "relay:deliveryReviews":
+      return connection.request("telegram.delivery.list");
+    case "relay:resolveDelivery": {
+      const { action, peer, message_id, revision } = message.payload || {};
+      if (!["confirm", "retry", "continue"].includes(action)) throw new Error("无效的投递操作");
+      await connection.request("telegram.delivery.resolve", { action, peer, message_id, revision });
+      await applyGoRelayStatus(connection, await connection.request("status.get"));
+      runGoRelayReviewContinuations(connection);
+      break;
+    }
     case "relay:checkBot":
       return connection.request("bot.check", { token: String(message.payload?.token || "").trim() });
     case "relay:test": {
@@ -614,8 +629,9 @@ function onGoRelayFrame(connection, frame) {
       .catch((error) => { goRelayError = error.message; });
   }
   if (frame.type === "telegram.inbox.changed") runRelayTelegramInbox(connection);
-  if (frame.type === "node.poll" && Date.now() >= goRelayNextSyncAt) {
-    runGoRelaySync(connection);
+  if (frame.type === "node.poll") {
+    if (Date.now() >= goRelayNextSyncAt) runGoRelaySync(connection);
+    runGoRelayReviewContinuations(connection);
   }
   if (frame.type === "node.send" && /^tg:[0-9]+:[0-9]+(?::[0-9]+:album:[0-9]+)?$/.test(frame.id || "")
       && !goRelayRunningJobs.has(frame.id)) {
@@ -789,6 +805,7 @@ async function syncGoRelayMessages(connection, due = { node: true, rss: true }) 
     goRelayStatus = await activateRelayTelegramInbox(connection, goRelayStatus);
     if (goRelayStatus.telegram_inbox_active) runRelayTelegramInbox(connection);
   }
+  runGoRelayReviewContinuations(connection);
   if (account) await initializeGoRelayBrowserSession(settings, account);
   if (!hasGoRelayNotificationTarget(goRelayStatus.notifications)) return;
   await applyGoRelayTargetBaseline(connection);
@@ -1062,12 +1079,11 @@ async function relayGoPrivateMessage(connection, account, peer, name, item, outg
     try {
       await sendRelayTelegramNotification(connection, status, notification);
     } catch (error) {
-      if (!status.telegram_delivery_review || error.telegramDeliveryState !== "unknown" || !error.telegramOperationId
-          || !["sendMessage", "sendPhoto"].includes(error.telegramMethod)) throw error;
+      if (!status.telegram_delivery_review || !isUnconfirmedTelegramSend(error)) throw error;
       await connection.request("telegram.delivery.review", {
         ...source, operation_id: error.telegramOperationId,
         notification: {
-          ...notification, text: content.slice(0, 4000), images: images.slice(0, 20),
+          ...notification, text: content.slice(0, 4000),
           silent: Boolean(status.silent || silent)
         }
       });
@@ -1085,6 +1101,41 @@ async function relayGoPrivateMessage(connection, account, peer, name, item, outg
     id, account, peer, name: name.slice(0, 96), text: content,
     ...(images.length && { images }), ...(outgoing && { outgoing }), ...(silent && { silent })
   });
+}
+
+function runGoRelayReviewContinuations(connection) {
+  if (isGoRelayBackupRestoring() || goRelayReviewWork || connection !== goRelayConnection ||
+      !goRelayStatus?.telegram_review_actions || !goRelayStatus?.account ||
+      !(goRelayStatus.pending_delivery_reviews > 0) || !goRelayStatus.enabled ||
+      !hasGoRelayNotificationTarget(goRelayStatus.notifications)) return;
+  goRelayReviewWork = continueGoRelayReviews(connection, goRelayStatus.account)
+    .catch((error) => { if (connection === goRelayConnection) goRelayError = error.message; })
+    .finally(() => { goRelayReviewWork = null; });
+}
+
+async function continueGoRelayReviews(connection, account) {
+  const available = () => connection === goRelayConnection && goRelayStatus?.account === account &&
+    goRelayStatus.enabled && hasGoRelayNotificationTarget(goRelayStatus.notifications);
+  for (let i = 0; i < 5 && available(); i += 1) {
+    const review = await connection.request("telegram.delivery.next");
+    if (!review || !available()) return;
+    const { peer, message_id, revision, thread, notification } = review;
+    const decision = { peer, message_id, revision, action: "complete" };
+    try {
+      await sendRelayTelegramNotification(connection, goRelayStatus, notification, { thread });
+    } catch (error) {
+      if (isUnconfirmedTelegramSend(error)) {
+        decision.action = "repark";
+        decision.operation_id = error.telegramOperationId;
+      } else {
+        if (!error.relayRequestRejected && (!error.telegramDeliveryState ||
+            ["queued", "sending"].includes(error.telegramDeliveryState) || error.retryAfterSeconds > 0)) throw error;
+        decision.action = "block";
+      }
+    }
+    if (!available()) return;
+    await connection.request("telegram.delivery.resolve", decision);
+  }
 }
 
 async function syncGoRelayActivity(connection, account, settings = {}, due = { node: true, rss: true }) {

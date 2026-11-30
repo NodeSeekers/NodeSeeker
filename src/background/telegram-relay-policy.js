@@ -272,7 +272,12 @@ async function syncRelayTelegramTopicIntro(connection, target, route, silent) {
   }
 }
 
-async function sendRelayTelegramNotification(connection, status, notification) {
+function isUnconfirmedTelegramSend(error) {
+  return error.telegramDeliveryState === "unknown" && Boolean(error.telegramOperationId)
+    && ["sendMessage", "sendPhoto"].includes(error.telegramMethod);
+}
+
+async function sendRelayTelegramNotification(connection, status, notification, { thread } = {}) {
   const chatId = Number(status.admin_id);
   if (status.notifications?.personal === false || !Number.isSafeInteger(chatId) || chatId <= 0) return;
   const target = { chat_id: chatId };
@@ -286,12 +291,16 @@ async function sendRelayTelegramNotification(connection, status, notification) {
     const destination = notification.legacyEvent.startsWith("activity-comment:") ? `${chatId}:personal` : `${chatId}:${thread}:personal`;
     return Boolean(legacy[`${notification.legacyEvent}:${destination}:${part}`]);
   };
+  const text = notification.outgoing && notification.text ? "我：" + notification.text : notification.text;
+  const sendParts = (thread) => sendRelayTelegramParts(connection, [...intent, thread],
+    { ...target, message_thread_id: thread }, text, attachments, silent, alreadySent(thread));
+  if (thread) return sendParts(thread);
+
   return withRelayTelegramCommentReceipt(status, target, notification, async () => {
     const open = (replace) => ensureRelayTelegramTopic(connection, target, notification.peer, notification.account, notification.name, { replace, event: notification.event });
-    const text = notification.outgoing && notification.text ? `我：${notification.text}` : notification.text;
     const send = async (route) => {
       await syncRelayTelegramTopicIntro(connection, target, route, silent);
-      return sendRelayTelegramParts(connection, [...intent, route.thread], { ...target, message_thread_id: route.thread }, text, attachments, silent, alreadySent(route.thread));
+      return sendParts(route.thread);
     };
     let route = await open(0);
     try {

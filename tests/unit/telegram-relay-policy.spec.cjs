@@ -622,3 +622,41 @@ test("an ambiguous private send is parked durably before later messages in the s
   await sync();
   expect(sent).toEqual(["dm:31:102"]);
 });
+
+for (const nextState of ["sent", "unknown"]) {
+  test("manual delivery review resumes the original topic when the next image is " + nextState, async () => {
+    const context = policySandbox();
+    const photo1 = "https://img.example.test/first.png";
+    const photo2 = "https://img.example.test/second.png";
+    const review = {
+      peer: "31", message_id: "105", revision: 2, thread: 86,
+      notification: {
+        account: "47", event: "dm:31:105", peer: "31", name: "Sender",
+        text: "", images: [photo1, photo2]
+      }
+    };
+    const original = await context.relayTelegramOperationKey(["47", "dm:31:105", 91, 0, 86, "photo", 0]) + ":0";
+    const nextId = await context.relayTelegramOperationKey(["47", "dm:31:105", 91, 0, 86, "photo", 1]) + ":0";
+    const actualSends = [];
+    const decisions = [];
+    const connection = { request: async (type, payload) => {
+      if (type === "telegram.delivery.next") return decisions.length ? null : review;
+      if (type === "telegram.delivery.resolve") return decisions.push(payload);
+      if (type === "telegram.submit") {
+        expect(payload.params.message_thread_id).toBe(86);
+        if (payload.id === original) return { state: "sent" };
+        expect(payload.id).toBe(nextId);
+        actualSends.push(payload.params.photo);
+        return { state: nextState };
+      }
+      throw new Error("Review used a different delivery path: " + type);
+    } };
+    context.connect(connection, status);
+    await context.continueGoRelayReviews(connection, "47");
+    expect(actualSends).toEqual([photo2]);
+    expect(decisions).toEqual([{
+      peer: "31", message_id: "105", revision: 2,
+      ...(nextState === "sent" ? { action: "complete" } : { action: "repark", operation_id: nextId })
+    }]);
+  });
+}

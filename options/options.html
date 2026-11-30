@@ -684,7 +684,7 @@
             <div><h2 id="telegramMessageTitle">Telegram 通知</h2><p>接收 NodeSeek 私信、回复、提及和关键词新帖提醒。</p></div>
           </div>
           <details id="goRelayConnection" class="config-description relay-connection">
-            <summary>Go 中继 · <span id="goRelayConnectionState" role="status" data-state="pending">未配对</span></summary>
+            <summary>Go 中继 · <span id="goRelayConnectionState" role="status" data-state="pending">未配对</span> <span id="goRelayReviewCount" hidden></span></summary>
             <div class="relay-connection-fields">
               <label><span>WSS 地址</span><input id="goRelayEndpoint" type="url" placeholder="wss://hk.6818158.xyz:8443/relay/…" autocomplete="off" spellcheck="false"></label>
               <label id="goRelayPairFields"><span>配对码</span><input id="goRelayPairCode" type="password" autocomplete="off" spellcheck="false"></label>
@@ -693,6 +693,10 @@
               <button id="goRelayUnpair" type="button" hidden>解除配对</button>
             </div>
             <p id="goRelayError" class="config-description" role="alert" hidden></p>
+            <section id="goRelayReviews" aria-label="待核对的 Telegram 投递" hidden>
+              <p id="goRelayReviewHint" role="status" hidden></p>
+              <ul id="goRelayReviewList" class="telegram-target-list"></ul>
+            </section>
           </details>
         </section>
 
