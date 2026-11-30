@@ -191,7 +191,7 @@ async function restoreTelegramConfig(relay, { keepToken = false } = {}) {
       config.telegramSystemFeedNotificationsEnabled = policy.feed;
       config.telegramSystemLikeNotificationsEnabled = policy.like;
       config.telegramMonitorIntervalSeconds = policy.interval || 30;
-      config.telegramOfflineMessageSyncEnabled = policy.offline !== false;
+      if (!relay.telegram_device_claims) config.telegramOfflineMessageSyncEnabled = policy.offline !== false;
       config.telegramKeywordRules = policy.rules || [];
       config.telegramBlockedKeywords = policy.blocked || [];
       config.telegramBoardSlugs = policy.boards || [];
@@ -497,10 +497,12 @@ async function saveTelegramConfig({ silent = false, overrides = {} } = {}) {
         const status = goRelayViewState.status;
         const policyInitialized = botWasConfigured && status.notification_revision !== 0 && status.notifications?.interval > 0;
         const previous = policyInitialized ? telegramSavedPolicy : undefined;
-        const changes = Object.fromEntries(Object.entries(policy).filter(([key, value]) =>
+        const sharedPolicy = { ...policy };
+        if (status.telegram_device_claims) delete sharedPolicy.offline;
+        const changes = Object.fromEntries(Object.entries(sharedPolicy).filter(([key, value]) =>
           !previous || JSON.stringify(previous[key]) !== JSON.stringify(value)));
         const view = await saveGoRelayNotificationChanges(
-          changes, policyInitialized ? telegramRenderedRevision : status.notification_revision, policy
+          changes, policyInitialized ? telegramRenderedRevision : status.notification_revision, sharedPolicy
         );
         telegramRenderedRevision = view?.status?.notification_revision ?? telegramRenderedRevision;
         telegramSavedPolicy = { ...previous, ...policy };

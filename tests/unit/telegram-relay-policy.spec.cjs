@@ -660,3 +660,48 @@ for (const nextState of ["sent", "unknown"]) {
     }]);
   });
 }
+
+test("one Telegram reply is dispatched by only one of two connected browsers", async () => {
+  const clients = [policySandbox(), policySandbox()];
+  const event = { id: 101, thread: 86, text: "reply", sequence: 1 };
+  let owner;
+  const sent = [];
+  await Promise.all(clients.map(async (context, index) => {
+    const connection = { request: async (type) => {
+      if (type === "telegram.inbox.list") return [event];
+      if (type === "telegram.inbox.claim") {
+        if (owner == null) owner = index;
+        return owner === index;
+      }
+      if (type === "telegram.route.reverse") return { account: "47", peer: "31", thread: 86 };
+      throw new Error("Unexpected request: " + type);
+    } };
+    context.deliverRelayTelegramInboxMessage = async () => sent.push(index);
+    context.connect(connection, { ...status, telegram_device_claims: true });
+    await context.processRelayTelegramInbox(connection);
+  }));
+  expect(sent).toEqual([owner]);
+});
+
+test("only the sending browser suppresses its reply and offline settings stay independent", async () => {
+  const a = policySandbox();
+  const b = policySandbox();
+  const scope = "fixed-endpoint|47";
+  const fingerprint = "sample-fingerprint";
+  const messages = [{ id: "105", sender_id: "47", receiver_id: "31", content: "reply" }];
+  a.getNodeSeekOutgoingFingerprint = b.getNodeSeekOutgoingFingerprint = async () => fingerprint;
+  a.isNodeSeekMessageIdAfter = b.isNodeSeekMessageIdAfter = (id, baseline) => Number(id) > Number(baseline);
+  await a.updateGoRelayEcho(scope, "reply-job", () => ({
+    peer: "31", baseline: "104", fingerprint, updatedAt: Date.now()
+  }));
+  const reflectedA = await a.reconcileGoRelayEchoes(scope, "47", "31", messages, await a.getGoRelayEchoes(scope));
+  const reflectedB = await b.reconcileGoRelayEchoes(scope, "47", "31", messages, await b.getGoRelayEchoes(scope));
+  expect(reflectedA.has("105")).toBe(true);
+  expect(reflectedB.has("105")).toBe(false);
+
+  await a.chrome.storage.local.set({ telegramOfflineMessageSyncEnabled: false });
+  await b.chrome.storage.local.set({ telegramOfflineMessageSyncEnabled: true });
+  const shared = { ...status, telegram_device_claims: true };
+  expect(await a.shouldReplayGoRelayOfflineMessages(shared)).toBe(false);
+  expect(await b.shouldReplayGoRelayOfflineMessages(shared)).toBe(true);
+});

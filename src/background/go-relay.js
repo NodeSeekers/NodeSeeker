@@ -352,7 +352,9 @@ async function changeGoRelay(message) {
       return goRelayView(false);
     }
     case "relay:unpair":
-      if (goRelayStatus?.enabled ?? settings.enabled) throw new Error("请先暂停 Go 中继");
+      if (!goRelayStatus?.telegram_device_claims && (goRelayStatus?.enabled ?? settings.enabled)) {
+        throw new Error("请先暂停 Go 中继");
+      }
       const connection = await ensureGoRelayConnection();
       if (!connection?.authenticated) throw new Error("请先连接 Go 服务，再解除配对");
       await connection.request("device.release");
@@ -434,7 +436,7 @@ async function changeGoRelay(message) {
       if (!view?.configured || !view?.topics) throw new Error("请先配置支持私聊话题的 Bot");
       if (!view.webhook_enabled) view = await connection.request("webhook.enable", { plugin_inbox: true });
       if (view.telegram_inbox) await activateRelayTelegramInbox(connection, view);
-      if (settings.manuallyPaused && view.notifications?.offline === false) {
+      if (settings.manuallyPaused && !await shouldReplayGoRelayOfflineMessages(view)) {
         await goRelaySyncWork;
         await resetGoRelayNotificationBaseline();
       }
@@ -825,8 +827,17 @@ async function initializeGoRelayBrowserSession(settings, account) {
   const scope = settings.endpoint + "|" + account;
   const seen = await session.get({ goRelayBrowserSession: "" });
   if (seen.goRelayBrowserSession === scope) return;
-  if (goRelayStatus?.notifications?.offline === false) await resetGoRelayNotificationBaseline();
+  if (!await shouldReplayGoRelayOfflineMessages(goRelayStatus)) await resetGoRelayNotificationBaseline();
   await session.set({ goRelayBrowserSession: scope });
+}
+
+async function shouldReplayGoRelayOfflineMessages(status) {
+  const sharedDefault = status?.notifications?.offline !== false;
+  if (!status?.telegram_device_claims) return sharedDefault;
+  const { telegramOfflineMessageSyncEnabled } = await chrome.storage.local.get({
+    telegramOfflineMessageSyncEnabled: sharedDefault
+  });
+  return telegramOfflineMessageSyncEnabled === true;
 }
 
 function applyGoRelayTargetBaseline(connection) {

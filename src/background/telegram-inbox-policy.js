@@ -57,7 +57,17 @@ async function processRelayTelegramInbox(connection) {
     });
     if (!command && !event.callback && !status.enabled) continue;
     if (blocked.has(event.thread) && !command && !event.callback) continue;
+    const privateMessage = !command && !event.callback && event.thread && !String(event.text || "").startsWith("/");
+    if (privateMessage && event.album && Date.now() - 1000 * Math.max(...group.map((item) => item.received)) < 3200) {
+      blocked.add(event.thread);
+      continue;
+    }
+    if (privateMessage && status.notifications?.personal !== false && !status.account) continue;
     try {
+      if (status.telegram_device_claims && !await connection.request("telegram.inbox.claim", { ids })) {
+        blocked.add(event.thread);
+        continue;
+      }
       if (command || event.callback) {
         await handleRelayTelegramManagement(connection, status, admin, event, command);
         await connection.request("telegram.inbox.ack", { ids });
@@ -67,15 +77,10 @@ async function processRelayTelegramInbox(connection) {
         await skip("未匹配到私聊话题或是未知命令");
         continue;
       }
-      if (event.album && Date.now() - 1000 * Math.max(...group.map((item) => item.received)) < 3200) {
-        blocked.add(event.thread);
-        continue;
-      }
       if (status.notifications?.personal === false) {
         await skip("个人推送目标已关闭");
         continue;
       }
-      if (!status.account) continue;
       const route = await connection.request("telegram.route.reverse", event.thread);
       if (!route || !/^\d+$/.test(route.peer) || route.account !== status.account) {
         await skip("话题没有对应的 NodeSeek 私聊");

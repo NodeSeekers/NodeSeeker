@@ -43,7 +43,7 @@ async function renderGoRelay(view, restore = false) {
   }
   document.querySelector("#goRelayPairFields").hidden = view.paired;
   document.querySelector("#goRelayPair").hidden = view.paired;
-  document.querySelector("#goRelayUnpair").hidden = !view.paired || view.active;
+  document.querySelector("#goRelayUnpair").hidden = !view.paired || (view.active && !state?.telegram_device_claims);
   document.querySelector("#goRelayImport").hidden =
     !view.connected || !view.legacyAvailable || (state?.legacy_imported && !view.legacyUpgradeAvailable) || view.active;
   const error = document.querySelector("#goRelayError");
