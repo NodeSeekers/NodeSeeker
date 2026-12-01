@@ -76,6 +76,71 @@ test("the plugin renders /start while keeping paused private replies in the inbo
   expect(actions.filter((entry) => entry.type === "telegram.inbox.ack")).toEqual([{ type: "telegram.inbox.ack", payload: { ids: [101] } }]);
 });
 
+test("pending Telegram replies recover the NodeSeek account while notification sync is still busy", async () => {
+  const context = policySandbox();
+  let now = 100_000;
+  context.Date = class extends Date { static now() { return now; } };
+  let account = "";
+  const lookups = [];
+  context.relayNodeSeekAccount = async () => {
+    lookups.push(now);
+    if (!account) throw new Error("temporary NodeSeek request failure");
+    return account;
+  };
+  const relayStatus = {
+    ...status, account, telegram_inbox: true, telegram_inbox_active: true, telegram_device_claims: true,
+    notifications: { personal: true, interval: 30, rss: true }
+  };
+  const pending = [];
+  const claimed = [];
+  const acknowledgements = [];
+  const connection = { endpoint: "wss://relay.example.test", async request(type, payload) {
+    if (type === "node.status") return { ...relayStatus, account: payload.account };
+    if (type === "telegram.inbox.list") return pending;
+    if (type === "telegram.inbox.claim") { claimed.push(...payload.ids); return true; }
+    if (type === "telegram.route.reverse") return { account, peer: "31", thread: payload };
+    if (type === "telegram.inbox.ack") { acknowledgements.push(payload.outcome); return; }
+    throw new Error(`Unexpected frame ${type}`);
+  } };
+  await context.chrome.storage.local.set({ goRelay: { endpoint: connection.endpoint } });
+  context.connect(connection, relayStatus);
+  let startActivity;
+  const activityStarted = new Promise((resolve) => { startActivity = resolve; });
+  let finishActivity;
+  const activity = new Promise((resolve) => { finishActivity = resolve; });
+  context.syncGoRelayActivity = () => { startActivity(); return activity; };
+  context.prepareRelayTelegramInboxImage = async () => "https://cdn.nodeimage.com/i/sample.png";
+  context.executeGoRelaySend = async (_connection, frame, delivery) => {
+    expect(frame.payload.account).toBe("47");
+    await delivery.confirm("sent");
+  };
+  try {
+    context.runGoRelaySync(connection);
+    await activityStarted;
+    await vm.runInContext("relayTelegramInboxWork", context);
+    pending.push({ id: 100, thread: 86, image: true }, { id: 101, thread: 86, text: "reply" });
+    now += 10_000;
+    await context.processRelayTelegramInbox(connection);
+    expect(claimed).toEqual([]);
+    expect(lookups).toEqual([100_000, 110_000]);
+
+    account = "47";
+    now += 5_000;
+    await context.processRelayTelegramInbox(connection);
+    expect(claimed).toEqual([]);
+    expect(lookups).toEqual([100_000, 110_000]);
+
+    now += 5_000;
+    await context.processRelayTelegramInbox(connection);
+    expect(lookups).toEqual([100_000, 110_000, 120_000]);
+    expect(claimed).toEqual([100, 101]);
+    expect(acknowledgements).toEqual(["sent", "sent"]);
+  } finally {
+    finishActivity();
+    await vm.runInContext("goRelaySyncWork", context);
+  }
+});
+
 test("the plugin groups an inbox album and acknowledges only after NodeSeek delivery", async () => {
   const context = policySandbox();
   const actions = [];
@@ -704,4 +769,66 @@ test("only the sending browser suppresses its reply and offline settings stay in
   const shared = { ...status, telegram_device_claims: true };
   expect(await a.shouldReplayGoRelayOfflineMessages(shared)).toBe(false);
   expect(await b.shouldReplayGoRelayOfflineMessages(shared)).toBe(true);
+});
+
+
+test("NodeSeek welcomes a newly observed incoming conversation once and skips old or self-initiated conversations", async () => {
+  const context = policySandbox();
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "../../src/background/nodeseek-notifications.js"), "utf8"), context);
+  const settings = { endpoint: "wss://relay.example.test", enabled: true };
+  const view = { ...status, conversation_presets: true, notifications: { private: true, personal: true } };
+  const attempts = [];
+  const newConnection = () => ({ async request(type, payload) {
+    expect(type).toBe("node.preset.welcome");
+    attempts.push(payload.peer);
+  } });
+  let connection = newConnection();
+  const messages = {
+    "31": [{ id: 100, sender_id: 31, receiver_id: 47 }]
+  };
+  context.connect(connection, view);
+  context.getGoRelaySettings = async () => settings;
+  context.fetchNodeSeekWithTimeout = async () => ({ ok: true, json: async () => ({
+    success: true,
+    msgArray: Object.entries(messages).map(([peer, rows]) => ({
+      sender_id: peer, receiver_id: 47, sender_name: "sample", max_id: rows.at(-1).id
+    }))
+  }) });
+  context.fetchNodeSeekConversationMessages = async (peer) => ({ msgArray: messages[peer] });
+  context.relayGoPrivateMessage = async () => {};
+  const poll = () => context.syncGoRelayPrivateMessages(connection, settings, "47");
+
+  await poll();
+  messages["31"].push({ id: 101, sender_id: 31, receiver_id: 47 });
+  messages["32"] = [{ id: 102, sender_id: 32, receiver_id: 47 }, { id: 103, sender_id: 32, receiver_id: 47 }];
+  messages["33"] = [{ id: 104, sender_id: 47, receiver_id: 33 }, { id: 105, sender_id: 33, receiver_id: 47 }];
+  await poll();
+  await poll();
+  expect(attempts).toEqual(["32"]);
+
+  connection = newConnection();
+  context.connect(connection, view);
+  messages["34"] = [{ id: 106, sender_id: 34, receiver_id: 47 }];
+  await poll();
+  await poll();
+  expect(attempts).toEqual(["32"]);
+});
+
+test("a preset cannot dispatch a NodeSeek POST when another browser owns its send claim", async () => {
+  const context = policySandbox();
+  const requests = [];
+  const settings = { endpoint: "wss://relay.example.test", enabled: true };
+  const connection = { async request(method) { requests.push(method); return false; } };
+  context.connect(connection, { ...status, topic_state: true, conversation_presets: true });
+  context.getGoRelaySettings = async () => settings;
+  context.relayNodeSeekAccount = async () => "47";
+  context.getNodeSeekSendBaselineMessageId = async () => "100";
+  context.getNodeSeekOutgoingFingerprint = async () => "a".repeat(64);
+  context.sendNodeSeekPrivateMessage = async () => { throw new Error("unexpected NodeSeek POST"); };
+
+  await context.executeGoRelaySend(connection, {
+    id: "preset-ns:27:91:welcome:47:31:0",
+    payload: { account: "47", peer: "31", text: "welcome" }
+  });
+  expect(requests).toEqual(["node.preset.begin"]);
 });

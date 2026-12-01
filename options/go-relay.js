@@ -61,6 +61,7 @@ async function renderGoRelay(view, restore = false) {
     renderTelegramMonitorStatus({ telegramMonitorPaused: !view.active });
     renderTelegramSilentPush({ telegramSilentPushEnabled: state.silent });
   }
+  globalThis.refreshTelegramPresets?.(goRelayViewState);
   await refreshGoRelayReviews();
 }
 

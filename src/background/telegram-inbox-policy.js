@@ -38,7 +38,7 @@ async function processRelayTelegramInbox(connection) {
   for (const event of events) {
     if (connection !== goRelayConnection) return;
     if (!remaining.delete(event.id)) continue;
-    const status = goRelayStatus;
+    let status = goRelayStatus;
     const command = relayInboxCommand(event, status.username);
     const admin = Number(status.admin_id);
     const group = [event];
@@ -62,7 +62,17 @@ async function processRelayTelegramInbox(connection) {
       blocked.add(event.thread);
       continue;
     }
-    if (privateMessage && status.notifications?.personal !== false && !status.account) continue;
+    if (privateMessage && status.notifications?.personal !== false && !status.account) {
+      const account = await refreshGoRelayNodeAccount(connection).catch((error) => {
+        if (connection === goRelayConnection) goRelayError = relayNodeSeekFailureReason(error, "读取 NodeSeek 账号失败");
+        return "";
+      });
+      if (!account) continue;
+      const updated = goRelayStatus;
+      if (connection !== goRelayConnection || !updated?.enabled || updated.bot_id !== status.bot_id || updated.admin_id !== status.admin_id) return;
+      if (updated.account !== account) continue;
+      status = updated;
+    }
     try {
       if (status.telegram_device_claims && !await connection.request("telegram.inbox.claim", { ids })) {
         blocked.add(event.thread);

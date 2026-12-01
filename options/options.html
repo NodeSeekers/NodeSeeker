@@ -450,6 +450,79 @@
                 <ul id="telegramTargetList" class="telegram-target-list" aria-label="Telegram 推送目标"></ul>
               </fieldset>
 
+              <div class="telegram-message-presets">
+                <details id="telegramWelcomePreset" class="telegram-preset-panel">
+                  <summary>
+                    <span>欢迎语</span>
+                    <span class="telegram-preset-summary" data-preset-count>未设置</span>
+                  </summary>
+                  <div class="telegram-preset-body">
+                    <p class="config-description">对方首次主动发来 NodeSeek 私信，或有人私聊 Telegram Bot 发送 <code>/start</code> 时，依次发送下方消息。</p>
+                    <ol class="telegram-preset-list" aria-label="欢迎语消息"></ol>
+                    <div class="telegram-preset-footer">
+                      <button type="button" data-preset-add>＋ 添加一条</button>
+                      <button type="button" data-preset-save="welcome" aria-describedby="telegramPresetStatus" disabled>保存到 NBM</button>
+                    </div>
+                  </div>
+                </details>
+                <details id="telegramCommandPresets" class="telegram-preset-panel">
+                  <summary>
+                    <span>快捷命令</span>
+                    <span class="telegram-preset-summary" data-preset-command-count>未设置</span>
+                  </summary>
+                  <div class="telegram-preset-body">
+                    <p class="config-description">管理员输入命令后，关联了 NodeSeek 私信的话题会回复 NodeSeek 对方，Telegram 原生对话会发送到当前对话。</p>
+                    <div class="telegram-command-list" data-preset-command-list></div>
+                    <div class="telegram-preset-footer">
+                      <button type="button" data-preset-add-command>＋ 添加命令</button>
+                      <button type="button" data-preset-save="commands" aria-describedby="telegramPresetStatus" disabled>保存到 NBM</button>
+                    </div>
+                  </div>
+                </details>
+                <template id="telegramPresetCommand">
+                  <details class="telegram-preset-panel telegram-command-editor">
+                    <summary>
+                      <code data-preset-command-label></code>
+                      <span class="telegram-preset-summary" data-preset-command-message-count>0 条消息</span>
+                    </summary>
+                    <div class="telegram-preset-body">
+                      <label class="telegram-command-name">
+                        <span>命令名称</span>
+                        <input type="text" data-preset-command-name placeholder="例如 /intro" maxlength="33" autocomplete="off" spellcheck="false">
+                      </label>
+                      <p class="config-description telegram-preset-error" role="status" data-preset-command-error hidden></p>
+                      <ol class="telegram-preset-list" aria-label="命令消息"></ol>
+                      <div class="telegram-preset-footer">
+                        <button type="button" data-preset-add>＋ 添加一条消息</button>
+                        <button type="button" data-preset-remove-command>删除命令</button>
+                      </div>
+                    </div>
+                  </details>
+                </template>
+                <div class="telegram-preset-preview-note telegram-preset-state">
+                  <p id="telegramPresetStatus" class="config-description" role="status"></p>
+                  <button type="button" data-preset-reload hidden>重新载入</button>
+                </div>
+                <template id="telegramPresetMessage">
+                  <li class="telegram-preset-message">
+                    <div class="telegram-preset-message-header">
+                      <span data-preset-order></span>
+                      <div class="telegram-preset-message-actions">
+                        <button type="button" data-preset-up aria-label="上移" title="上移">↑</button>
+                        <button type="button" data-preset-down aria-label="下移" title="下移">↓</button>
+                        <button type="button" data-preset-remove>删除</button>
+                      </div>
+                    </div>
+                    <textarea rows="2" aria-label="消息内容" placeholder="输入文字或粘贴图床直链，图片链接单独一行"></textarea>
+                    <div class="telegram-preset-preview" hidden>
+                      <button type="button" data-preset-preview-image>预览图片</button>
+                      <div class="telegram-preset-images"></div>
+                      <p class="config-description telegram-preset-error" role="status" data-preset-image-error hidden>有链接无法预览，请检查图片直链。</p>
+                    </div>
+                  </li>
+                </template>
+              </div>
+
               <div id="telegramTargetDependentSettings" hidden>
                 <fieldset id="telegramMonitorStatusCard" class="telegram-notification-settings is-monitoring">
                   <legend>步骤2.通知设置</legend>
@@ -993,5 +1066,6 @@
     <script src="data-management.js"></script>
     <script src="options.js"></script>
     <script src="go-relay.js"></script>
+    <script src="telegram-presets.js"></script>
   </body>
 </html>

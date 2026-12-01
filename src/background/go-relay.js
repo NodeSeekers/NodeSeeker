@@ -1,5 +1,6 @@
 const GO_RELAY_ALARM = "goRelayReconnect";
 const GO_RELAY_PROTOCOL = "nodeseeker-relay.v1";
+const GO_RELAY_ACCOUNT_RETRY_MS = 10_000;
 let goRelayConnection;
 let goRelayConnectWork;
 let goRelayStatus = null;
@@ -391,6 +392,10 @@ async function changeGoRelay(message) {
       });
       return null;
     }
+    case "relay:presetsGet":
+      return connection.request("presets.get", message.payload);
+    case "relay:presetsSave":
+      return connection.request("presets.save", message.payload);
     case "relay:topics": {
       await syncGoRelayTopicDeletions(connection);
       const topics = await connection.request("topics.list");
@@ -635,7 +640,8 @@ function onGoRelayFrame(connection, frame) {
     if (Date.now() >= goRelayNextSyncAt) runGoRelaySync(connection);
     runGoRelayReviewContinuations(connection);
   }
-  if (frame.type === "node.send" && /^tg:[0-9]+:[0-9]+(?::[0-9]+:album:[0-9]+)?$/.test(frame.id || "")
+  const preset = typeof frame.id === "string" && frame.id.startsWith("preset-ns:");
+  if (frame.type === "node.send" && (preset || /^tg:[0-9]+:[0-9]+(?::[0-9]+:album:[0-9]+)?$/.test(frame.id || ""))
       && !goRelayRunningJobs.has(frame.id)) {
     goRelayRunningJobs.add(frame.id);
     goRelaySendWork = goRelaySendWork.then(() => executeGoRelaySend(connection, frame))
@@ -795,14 +801,46 @@ async function relayNodeSeekAccount() {
   return String(user?.member_id || "");
 }
 
+function refreshGoRelayNodeAccount(connection) {
+  if (connection !== goRelayConnection || isGoRelayBackupRestoring() || !goRelayStatus?.enabled) {
+    return Promise.resolve("");
+  }
+  if (connection.accountRefresh) return connection.accountRefresh;
+  const now = Date.now();
+  if (!goRelayStatus.account && now < (connection.nextAccountCheckAt ?? 0)) return Promise.resolve("");
+
+  connection.nextAccountCheckAt = now + GO_RELAY_ACCOUNT_RETRY_MS;
+  connection.accountRefresh = announceGoRelayNodeAccount(connection).finally(() => {
+    connection.accountRefresh = null;
+  });
+  return connection.accountRefresh;
+}
+
+async function announceGoRelayNodeAccount(connection) {
+  let error = "";
+  const account = await relayNodeSeekAccount().catch((failure) => {
+    error = relayNodeSeekFailureReason(failure, "读取 NodeSeek 账号失败");
+    return "";
+  });
+  const { endpoint } = await getGoRelaySettings();
+  if (connection !== goRelayConnection || endpoint !== connection.endpoint || isGoRelayBackupRestoring() || !goRelayStatus?.enabled) return "";
+  const previous = goRelayStatus.account;
+  const status = await connection.request("node.status", {
+    account, images: true, ...(goRelayStatus.conversation_presets && { presets: true })
+  });
+  if (connection !== goRelayConnection || isGoRelayBackupRestoring() || !goRelayStatus?.enabled) return "";
+  await applyGoRelayStatus(connection, status);
+  if (connection !== goRelayConnection || !goRelayStatus?.enabled || (goRelayStatus.account || "") !== account) return "";
+  if (!account) goRelayError = error || "请在当前浏览器登录 NodeSeek";
+  else if (!previous) goRelayError = "";
+  return account;
+}
+
 async function syncGoRelayMessages(connection, due = { node: true, rss: true }) {
   const settings = await getGoRelaySettings();
-  if (!(goRelayStatus?.enabled ?? settings.enabled) || connection !== goRelayConnection) return;
-  const account = await relayNodeSeekAccount().catch(() => "");
-  const current = await getGoRelaySettings();
-  if (!(goRelayStatus?.enabled ?? current.enabled) || current.endpoint !== settings.endpoint || connection !== goRelayConnection) return;
-  await applyGoRelayStatus(connection, await connection.request("node.status", { account, images: true }));
-  if (connection !== goRelayConnection || !goRelayStatus) return;
+  if (!(goRelayStatus?.enabled ?? settings.enabled) || connection !== goRelayConnection || settings.endpoint !== connection.endpoint) return;
+  const account = await refreshGoRelayNodeAccount(connection);
+  if (connection !== goRelayConnection || !goRelayStatus?.enabled) return;
   if (goRelayStatus.telegram_inbox) {
     goRelayStatus = await activateRelayTelegramInbox(connection, goRelayStatus);
     if (goRelayStatus.telegram_inbox_active) runRelayTelegramInbox(connection);
@@ -818,7 +856,7 @@ async function syncGoRelayMessages(connection, due = { node: true, rss: true }) 
   ]);
   const failed = results.find((result) => result.status === "rejected");
   if (failed) throw failed.reason;
-  goRelayError = account ? "" : "请在当前浏览器登录 NodeSeek";
+  if (account && goRelayStatus?.account === account) goRelayError = "";
 }
 
 async function initializeGoRelayBrowserSession(settings, account) {
@@ -982,6 +1020,11 @@ async function syncGoRelayPrivateMessages(connection, settings, account) {
   const scope = settings.endpoint + "|" + account;
   const stored = (await chrome.storage.local.get({ goRelayCursor: null })).goRelayCursor;
   const previous = stored?.scope === scope ? stored.peers : null;
+  const observed = connection.presetWelcomePoll;
+  const checkInterval = Number(goRelayStatus?.notifications?.interval) || 30;
+  const watchingForNewContacts = goRelayStatus?.conversation_presets && observed?.scope === scope
+    && Date.now() - observed.at <= Math.max(60_000, checkInterval * 2500);
+  connection.presetWelcomePoll = { scope, at: Date.now() };
   const cursors = structuredClone(previous || {});
   const hasTopicState = goRelayStatus?.topic_state === true;
   const echoes = hasTopicState ? await getGoRelayEchoes(scope) : [];
@@ -1023,6 +1066,12 @@ async function syncGoRelayPrivateMessages(connection, settings, account) {
         ? await reconcileGoRelayEchoes(scope, account, peer, messages, echoes) : new Map();
       if (changed) {
         if (!messages.some((item) => String(item?.id) === latest)) throw new Error("NodeSeek 私信列表尚未同步");
+        if (watchingForNewContacts && !isSystem && peer !== account && !Object.hasOwn(previous, peer)
+            && goRelayStatus?.notifications?.private !== false && goRelayStatus?.notifications?.personal !== false
+            && messages.length && messages.every((message) =>
+              String(message.sender_id) === peer && String(message.receiver_id) === account)) {
+          await connection.request("node.preset.welcome", { account, peer });
+        }
         for (const item of messages) {
           const id = String(item.id);
           if (!isNodeSeekMessageIdAfter(id, cursors[peer]) || Number(id) > Number(latest)) continue;
@@ -1238,6 +1287,7 @@ function relayNodeSeekFailureReason(error, fallback) {
 }
 
 async function executeGoRelaySend(connection, frame, delivery = null) {
+  const preset = typeof frame.id === "string" && frame.id.startsWith("preset-ns:");
   const settings = await getGoRelaySettings();
   if (!(goRelayStatus?.enabled ?? settings.enabled) || connection !== goRelayConnection) return;
   const { account, peer, text: caption, images = [], verification } = frame.payload || {};
@@ -1274,7 +1324,8 @@ async function executeGoRelaySend(connection, frame, delivery = null) {
   if (!receipt) {
     const text = await formatGoRelayPrivateMessage(connection, frame.id, caption, images);
     const baseline = await getNodeSeekSendBaselineMessageId(peer);
-    const fingerprint = images.length || trackEcho ? await getNodeSeekOutgoingFingerprint(peer, text) : undefined;
+    const fingerprint = images.length || trackEcho || preset ? await getNodeSeekOutgoingFingerprint(peer, text) : undefined;
+    if (preset && !await connection.request("node.preset.begin", { account, baseline, fingerprint }, frame.id)) return;
     await delivery?.started?.();
     await remember("attempting", baseline, fingerprint);
     if (trackEcho) await updateGoRelayEcho(echoScope, frame.id, (_entry, now) => ({ peer, baseline, fingerprint, updatedAt: now }));
@@ -1286,6 +1337,7 @@ async function executeGoRelaySend(connection, frame, delivery = null) {
         delete stored[scope];
         await chrome.storage.local.set({ goRelayReceipts: stored });
         if (trackEcho) await updateGoRelayEcho(echoScope, frame.id, () => null);
+        if (preset) await connection.request("node.preset.release", { account }, frame.id).catch(() => {});
         throw error;
       }
       if (error?.code === "NODESEEK_DM_REJECTED") {
@@ -1306,7 +1358,8 @@ async function executeGoRelaySend(connection, frame, delivery = null) {
   }
   if (trackEcho && receipt.state === "sent") {
     await updateGoRelayEcho(echoScope, frame.id, (entry, now) => ({
-      ...(entry || { peer, baseline: receipt.baseline, fingerprint: receipt.fingerprint }), markIncoming: true, updatedAt: now
+      ...(entry || { peer, baseline: receipt.baseline, fingerprint: receipt.fingerprint }),
+      markIncoming: !(preset && frame.id.includes(":welcome:")), updatedAt: now
     }));
   } else if (trackEcho && receipt.state === "failed") {
     await updateGoRelayEcho(echoScope, frame.id, () => null);
